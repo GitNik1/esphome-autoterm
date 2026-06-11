@@ -1,0 +1,19 @@
+# ESPHome build artifacts
+.esphome/
+.pioenvs/
+.pio/
+*.bin
+*.elf
+
+# Python / venv
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets (never commit real credentials)
+secrets.yaml
+
+# Logs / OS
+*.log
+.DS_Store
+Thumbs.db
