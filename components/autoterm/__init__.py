@@ -1,7 +1,10 @@
-"""ESPHome external component for the Autoterm 2D diesel heater.
+"""ESPHome external component for Autoterm diesel heaters.
 
 Sniffs / drives the 5V UART bus between the heater and its control panel.
-Byte map: see PROTOCOL.md in the repo root.
+Supports both the Air 2D (air heater) and Flow 5D (liquid/coolant heater)
+families via the ``model:`` option — the transport is identical, only a few
+status bytes are interpreted differently. Byte maps: see PROTOCOL.md (2D) and
+PROTOCOL_5D.md (5D) in the repo root.
 """
 
 import esphome.codegen as cg
@@ -11,9 +14,11 @@ from esphome.components import (
     sensor,
     text_sensor,
     uart,
+    climate,
 )
 from esphome.const import (
     CONF_ID,
+    CONF_MODEL,
     DEVICE_CLASS_FREQUENCY,
     DEVICE_CLASS_TEMPERATURE,
     DEVICE_CLASS_VOLTAGE,
@@ -27,52 +32,80 @@ from esphome.const import (
 CODEOWNERS = ["@GitNik1"]
 DEPENDENCIES = ["uart"]
 AUTO_LOAD = ["sensor", "text_sensor", "binary_sensor"]
+MULTI_CONF = True
 
 autoterm_ns = cg.esphome_ns.namespace("autoterm")
 Autoterm = autoterm_ns.class_("Autoterm", cg.PollingComponent, uart.UARTDevice)
+AutotermClimate = autoterm_ns.class_("AutotermClimate", climate.Climate, cg.Component)
+
+AutotermModel = autoterm_ns.enum("AutotermModel")
+MODELS = {
+    "air_2d": AutotermModel.MODEL_AIR_2D,
+    "flow_5d": AutotermModel.MODEL_FLOW_5D,
+}
 
 CONF_VOLTAGE = "voltage"
 CONF_CORE_TEMPERATURE = "core_temperature"
+CONF_INTAKE_TEMPERATURE = "intake_temperature"
+CONF_EXTERNAL_TEMPERATURE = "external_temperature"
+CONF_COOLANT_TEMPERATURE = "coolant_temperature"
 CONF_FAN_SETPOINT = "fan_setpoint"
 CONF_FAN_ACTUAL = "fan_actual"
 CONF_FUEL_PUMP = "fuel_pump"
+CONF_WATER_PUMP = "water_pump"
 CONF_RUN_STATE = "run_state"
 CONF_RUNNING = "running"
+CONF_AS_CLIMATE = "as_climate"
+
+
+def _temperature_schema():
+    return sensor.sensor_schema(
+        unit_of_measurement=UNIT_CELSIUS,
+        accuracy_decimals=0,
+        device_class=DEVICE_CLASS_TEMPERATURE,
+        state_class=STATE_CLASS_MEASUREMENT,
+    )
+
+
+def _fan_schema():
+    return sensor.sensor_schema(
+        accuracy_decimals=0,
+        state_class=STATE_CLASS_MEASUREMENT,
+        icon=ICON_FAN,
+    )
+
 
 CONFIG_SCHEMA = (
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(Autoterm),
+            cv.Optional(CONF_MODEL, default="air_2d"): cv.enum(MODELS, lower=True),
             cv.Optional(CONF_VOLTAGE): sensor.sensor_schema(
                 unit_of_measurement=UNIT_VOLT,
                 accuracy_decimals=1,
                 device_class=DEVICE_CLASS_VOLTAGE,
                 state_class=STATE_CLASS_MEASUREMENT,
             ),
-            cv.Optional(CONF_CORE_TEMPERATURE): sensor.sensor_schema(
-                unit_of_measurement=UNIT_CELSIUS,
-                accuracy_decimals=0,
-                device_class=DEVICE_CLASS_TEMPERATURE,
-                state_class=STATE_CLASS_MEASUREMENT,
-            ),
-            cv.Optional(CONF_FAN_SETPOINT): sensor.sensor_schema(
-                accuracy_decimals=0,
-                state_class=STATE_CLASS_MEASUREMENT,
-                icon=ICON_FAN,
-            ),
-            cv.Optional(CONF_FAN_ACTUAL): sensor.sensor_schema(
-                accuracy_decimals=0,
-                state_class=STATE_CLASS_MEASUREMENT,
-                icon=ICON_FAN,
-            ),
+            cv.Optional(CONF_CORE_TEMPERATURE): _temperature_schema(),
+            # Air 2D: byte3 = intake air. Flow 5D: byte4 = intake air.
+            cv.Optional(CONF_INTAKE_TEMPERATURE): _temperature_schema(),
+            # Air 2D only: byte4 = external / output air.
+            cv.Optional(CONF_EXTERNAL_TEMPERATURE): _temperature_schema(),
+            # Flow 5D only: byte3 = coolant temperature.
+            cv.Optional(CONF_COOLANT_TEMPERATURE): _temperature_schema(),
+            cv.Optional(CONF_FAN_SETPOINT): _fan_schema(),
+            cv.Optional(CONF_FAN_ACTUAL): _fan_schema(),
             cv.Optional(CONF_FUEL_PUMP): sensor.sensor_schema(
                 unit_of_measurement=UNIT_HERTZ,
                 accuracy_decimals=2,
                 device_class=DEVICE_CLASS_FREQUENCY,
                 state_class=STATE_CLASS_MEASUREMENT,
             ),
+            # Flow 5D only: byte18 = circulation water pump on/off.
+            cv.Optional(CONF_WATER_PUMP): binary_sensor.binary_sensor_schema(),
             cv.Optional(CONF_RUN_STATE): text_sensor.text_sensor_schema(),
             cv.Optional(CONF_RUNNING): binary_sensor.binary_sensor_schema(),
+            cv.Optional(CONF_AS_CLIMATE, default=False): cv.boolean,
         }
     )
     .extend(cv.polling_component_schema("1s"))
@@ -85,12 +118,32 @@ async def to_code(config):
     await cg.register_component(var, config)
     await uart.register_uart_device(var, config)
 
+    cg.add(var.set_model(config[CONF_MODEL]))
+
     if CONF_VOLTAGE in config:
         cg.add(var.set_voltage_sensor(await sensor.new_sensor(config[CONF_VOLTAGE])))
     if CONF_CORE_TEMPERATURE in config:
         cg.add(
             var.set_core_temperature_sensor(
                 await sensor.new_sensor(config[CONF_CORE_TEMPERATURE])
+            )
+        )
+    if CONF_INTAKE_TEMPERATURE in config:
+        cg.add(
+            var.set_intake_temperature_sensor(
+                await sensor.new_sensor(config[CONF_INTAKE_TEMPERATURE])
+            )
+        )
+    if CONF_EXTERNAL_TEMPERATURE in config:
+        cg.add(
+            var.set_external_temperature_sensor(
+                await sensor.new_sensor(config[CONF_EXTERNAL_TEMPERATURE])
+            )
+        )
+    if CONF_COOLANT_TEMPERATURE in config:
+        cg.add(
+            var.set_coolant_temperature_sensor(
+                await sensor.new_sensor(config[CONF_COOLANT_TEMPERATURE])
             )
         )
     if CONF_FAN_SETPOINT in config:
@@ -107,6 +160,12 @@ async def to_code(config):
         cg.add(
             var.set_fuel_pump_sensor(await sensor.new_sensor(config[CONF_FUEL_PUMP]))
         )
+    if CONF_WATER_PUMP in config:
+        cg.add(
+            var.set_water_pump_binary_sensor(
+                await binary_sensor.new_binary_sensor(config[CONF_WATER_PUMP])
+            )
+        )
     if CONF_RUN_STATE in config:
         cg.add(
             var.set_run_state_text_sensor(
@@ -119,3 +178,11 @@ async def to_code(config):
                 await binary_sensor.new_binary_sensor(config[CONF_RUNNING])
             )
         )
+
+    # Optional: Enable and register Climate wrapper if requested
+    if config.get(CONF_AS_CLIMATE, False):
+        cg.add_define("AUTOTERM_AS_CLIMATE")
+        clim = cg.new_Pvariable(cg.GenerateID(f"{config[CONF_ID]}_climate"), var)
+        await cg.register_component(clim, config)
+        await climate.register_climate(clim, config)
+        cg.add(var.set_climate(clim))

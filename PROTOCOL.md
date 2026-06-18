@@ -124,11 +124,44 @@ Lüften:     AA,4,13,0,F, 3,23,0,12,7F,0,83,1,24,8,0,41,42,0,0,0,0,0,60, .. (P9=
 
 ## 7. Offene Punkte / zu verifizieren
 
+### Protokoll-Struktur
+
 1. **P3 (Byte 8)** — Funktion unklar (sinkt über die Session). Ansaug-/Gehäusetemp prüfen.
 2. **P4=`7F`, P7=`01`, P18=`60`** — als Konstanten/Reserved bestätigen oder Bedeutung finden.
 3. **P9-Enum** — `4` vs `1` im Dauerbetrieb gegen weitere Captures gegenprüfen.
-4. **VENT-Feld** im Settings-Payload (`00` statt `01/02`) — beim aktiven Lüften gegenchecken.
-5. **P13:P14 / P15:P16** als 16-bit-Paare (Soll/Ist Pumpe bzw. Glüh) verifizieren.
+4. **P13:P14 / P15:P16** als 16-bit-Paare (Soll/Ist Pumpe bzw. Glüh) verifizieren.
+
+### Settings-Payload (CMD `0x02`)
+
+5. **VENT-Feld (Byte[4])** — im Handbuch (PU-27) als eigenständige Einstellung dokumentiert
+   (`-`=modulierend, `+`=zyklisch abschalten). In **allen Captures ist Byte[4]=`00`**; wir haben
+   keine Aufzeichnung mit aktiv gesetztem Ventilation-Flag. Konkrete Fragen:
+   - Ist `01`=an / `00`=aus die korrekte Kodierung, oder gibt es andere Werte?
+   - Wird das Flag auch im Start-Frame (CMD `0x01`) mitgesetzt?
+   - ⚠️ Die aktuelle ESPHome-Implementierung schreibt den Wert an Byte[4] — ungetestet.
+   - **Benötigt:** Sniffer-Log, bei dem im PU-27-Display der Ventilation-Schalter umgelegt wird.
+
+6. **Byte[0:1] = `FF FF` im Settings-/Start-Frame** — die 5D-Dokumentation nennt diese Bytes
+   „Work time (uint16 BE, Minuten)". Bei der Air 2D sind sie immer `FF FF`. Bedeutung unklar:
+   - Werden sie von der Air 2D ignoriert (Don't-care)?
+   - Entspricht `FF FF` = 65535 min = „unbegrenzte Laufzeit"?
+   - Oder ist die Interpretation bei Air 2D grundsätzlich anders?
+
+### Keepalive (CMD `0x11`)
+
+7. **Wert des Panel-Temp-Frames relevant?** — Bestätigt: CMD `0x11` muss jede Polling-Runde
+   gesendet werden, sonst bleibt die Air 2D in „Ignition" hängen (reproduziert). Offen:
+   - Spielt der gesendete Temperaturwert eine Rolle für das Heizverhalten
+     (z. B. bei Modus „By T panel")?
+   - Bei fehlendem Intake-Sensor sendet die Komponente derzeit `20` als Fallback — vertretbar?
+
+### Implementierungs-Status
+
+8. **send_settings_air2d() via CMD `0x02`** — Schreibpfad (Panel sendet 6-Byte-Payload) ist in
+   der Komponente implementiert, aber bisher **nicht mit echtem Gerät getestet**. Der Heizer
+   quittiert Settings-Frames in den Captures nicht explizit; unklar ob er den Wert übernimmt
+   oder nur ACK-lest.
+   - **Benötigt:** Sniffer-Log nach Änderung einer Einstellung über ESPHome, Status-Echo prüfen.
 
 ---
 
