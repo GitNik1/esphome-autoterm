@@ -304,8 +304,6 @@ void Autoterm::send_settings_5d(uint8_t twait_p, uint8_t warmup_auto, uint8_t tw
 void Autoterm::dump_config() {
   ESP_LOGCONFIG(TAG, "Autoterm (%s):",
                 this->model_ == MODEL_FLOW_5D ? "Flow 5D / liquid" : "Air 2D");
-  // Air 2D bus = 9600 baud, Flow 5D bus = 2400 baud (verified).
-  this->check_uart_settings(this->model_ == MODEL_FLOW_5D ? 2400 : 9600);
   LOG_SENSOR("  ", "Voltage", this->voltage_sensor_);
   LOG_SENSOR("  ", "Core temperature", this->core_temp_sensor_);
   LOG_SENSOR("  ", "Intake temperature", this->intake_temp_sensor_);
