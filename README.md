@@ -77,10 +77,7 @@ autoterm:
     name: "Heater Voltage"
   core_temperature:
     name: "Heater Core Temperature"
-  intake_temperature:      # 2D: intake air | 5D: intake air (byte 4)
-    name: "Heater Intake Temperature"
-  external_temperature:    # 2D only: external / output air
-    name: "Heater External Temperature"
+  panel_temperature: cabin_temp  # sensor id sent in the 0x11 keepalive (default 20 °C)
   fan_setpoint:
     name: "Heater Fan Setpoint"
   fan_actual:
@@ -92,6 +89,12 @@ autoterm:
   running:
     name: "Heater Running"
 ```
+
+The Air 2D status frame has **no** intake or external air temperature (P3 is
+only the echo of the 0x11 panel temperature, P4 is a constant `0x7F`), so
+`intake_temperature` is rejected for `air_2d` and `external_temperature` was
+removed. Feed a real cabin sensor via `panel_temperature` instead — the heater
+regulates against it in mode "By T panel".
 
 All sensor blocks are **optional** — omit any you don't need. See
 [`example.yaml`](example.yaml) for a full config with control buttons and a
@@ -126,7 +129,28 @@ autoterm:
     name: "Heater Core Temperature"
   run_state:
     name: "Heater State"
+  experimental_control: false  # true = allow the UNDECODED 5D start (00 <temp>)
 ```
+
+The 5D start command is not decoded yet (one capture: `00 28`). Without
+`experimental_control: true`, `start_heater()` and climate HEAT are ignored on
+the 5D with a warning; `stop_heater()` always works.
+
+### Climate
+
+```yaml
+climate:
+  - platform: autoterm
+    autoterm_id: heater      # Air 2D: OFF / HEAT (By T panel, 1–30 °C) / FAN_ONLY
+    name: "Heater"           #         fan LOW/MEDIUM/HIGH = ventilation level 3/6/9
+    power: 5                 # 2D power byte for start/settings
+```
+
+On the Flow 5D the climate shows the coolant temperature and heating action;
+it offers HEAT (target 20–90 °C) only with `experimental_control: true`. The
+climate follows the heater state, so a start/stop from the original panel is
+reflected after a few seconds. The old `as_climate:` option is replaced by this
+platform.
 
 ### Control from lambdas
 

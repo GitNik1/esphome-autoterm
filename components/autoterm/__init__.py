@@ -14,7 +14,6 @@ from esphome.components import (
     sensor,
     text_sensor,
     uart,
-    climate,
 )
 from esphome.const import (
     CONF_ID,
@@ -36,7 +35,6 @@ MULTI_CONF = True
 
 autoterm_ns = cg.esphome_ns.namespace("autoterm")
 Autoterm = autoterm_ns.class_("Autoterm", cg.PollingComponent, uart.UARTDevice)
-AutotermClimate = autoterm_ns.class_("AutotermClimate", climate.Climate, cg.Component)
 
 AutotermModel = autoterm_ns.enum("AutotermModel")
 MODELS = {
@@ -56,6 +54,9 @@ CONF_WATER_PUMP = "water_pump"
 CONF_RUN_STATE = "run_state"
 CONF_RUNNING = "running"
 CONF_AS_CLIMATE = "as_climate"
+CONF_AUTOTERM_ID = "autoterm_id"
+CONF_PANEL_TEMPERATURE = "panel_temperature"
+CONF_EXPERIMENTAL_CONTROL = "experimental_control"
 
 
 def _temperature_schema():
@@ -87,11 +88,15 @@ CONFIG_SCHEMA = (
                 state_class=STATE_CLASS_MEASUREMENT,
             ),
             cv.Optional(CONF_CORE_TEMPERATURE): _temperature_schema(),
-            # Air 2D: byte3 = intake air. Flow 5D: byte4 = intake air.
+            # Flow 5D only: p3, ~28 C, meaning still tentative. The Air 2D status
+            # frame has no intake temperature (P3 is the echo of our 0x11 frame).
             cv.Optional(CONF_INTAKE_TEMPERATURE): _temperature_schema(),
-            # Air 2D only: byte4 = external / output air.
-            cv.Optional(CONF_EXTERNAL_TEMPERATURE): _temperature_schema(),
-            # Flow 5D only: byte3 = coolant temperature.
+            # Air 2D P4 is a constant 0x7F, there is no external temperature.
+            cv.Optional(CONF_EXTERNAL_TEMPERATURE): cv.invalid(
+                "external_temperature was removed: the Air 2D status byte is a constant "
+                "(0x7F), not a temperature. Use panel_temperature for a cabin sensor."
+            ),
+            # Flow 5D only: p4 = coolant / water temperature (verified).
             cv.Optional(CONF_COOLANT_TEMPERATURE): _temperature_schema(),
             cv.Optional(CONF_FAN_SETPOINT): _fan_schema(),
             cv.Optional(CONF_FAN_ACTUAL): _fan_schema(),
@@ -105,7 +110,15 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_WATER_PUMP): binary_sensor.binary_sensor_schema(),
             cv.Optional(CONF_RUN_STATE): text_sensor.text_sensor_schema(),
             cv.Optional(CONF_RUNNING): binary_sensor.binary_sensor_schema(),
-            cv.Optional(CONF_AS_CLIMATE, default=False): cv.boolean,
+            # Air 2D: sensor reported to the heater in the 0x11 keepalive
+            # (regulation in mode "By T panel", current temperature of the climate).
+            cv.Optional(CONF_PANEL_TEMPERATURE): cv.use_id(sensor.Sensor),
+            # Flow 5D: enable the undecoded 2-byte start command (00 <temp>).
+            cv.Optional(CONF_EXPERIMENTAL_CONTROL, default=False): cv.boolean,
+            cv.Optional(CONF_AS_CLIMATE): cv.invalid(
+                "as_climate was replaced by the climate platform: "
+                "'climate: - platform: autoterm, autoterm_id: <id>'"
+            ),
         }
     )
     .extend(cv.polling_component_schema("1s"))
@@ -120,6 +133,23 @@ MODEL_BAUD_RATES = {
 
 
 def _final_validate(config):
+    model = config[CONF_MODEL]
+    if model == "air_2d" and CONF_INTAKE_TEMPERATURE in config:
+        raise cv.Invalid(
+            "intake_temperature is not available on air_2d: status P3 is only the "
+            "echo of the 0x11 panel temperature. Use panel_temperature instead.",
+            path=[CONF_INTAKE_TEMPERATURE],
+        )
+    if model == "flow_5d" and CONF_PANEL_TEMPERATURE in config:
+        raise cv.Invalid(
+            "panel_temperature is only used by air_2d (0x11 keepalive)",
+            path=[CONF_PANEL_TEMPERATURE],
+        )
+    if model == "air_2d" and config[CONF_EXPERIMENTAL_CONTROL]:
+        raise cv.Invalid(
+            "experimental_control only applies to flow_5d",
+            path=[CONF_EXPERIMENTAL_CONTROL],
+        )
     return uart.final_validate_device_schema(
         "autoterm",
         baud_rate=MODEL_BAUD_RATES[config[CONF_MODEL]],
@@ -151,12 +181,6 @@ async def to_code(config):
         cg.add(
             var.set_intake_temperature_sensor(
                 await sensor.new_sensor(config[CONF_INTAKE_TEMPERATURE])
-            )
-        )
-    if CONF_EXTERNAL_TEMPERATURE in config:
-        cg.add(
-            var.set_external_temperature_sensor(
-                await sensor.new_sensor(config[CONF_EXTERNAL_TEMPERATURE])
             )
         )
     if CONF_COOLANT_TEMPERATURE in config:
@@ -198,10 +222,7 @@ async def to_code(config):
             )
         )
 
-    # Optional: Enable and register Climate wrapper if requested
-    if config.get(CONF_AS_CLIMATE, False):
-        cg.add_define("AUTOTERM_AS_CLIMATE")
-        clim = cg.new_Pvariable(cg.GenerateID(f"{config[CONF_ID]}_climate"), var)
-        await cg.register_component(clim, config)
-        await climate.register_climate(clim, config)
-        cg.add(var.set_climate(clim))
+    if CONF_PANEL_TEMPERATURE in config:
+        panel = await cg.get_variable(config[CONF_PANEL_TEMPERATURE])
+        cg.add(var.set_panel_temperature_sensor(panel))
+    cg.add(var.set_experimental_control(config[CONF_EXPERIMENTAL_CONTROL]))
