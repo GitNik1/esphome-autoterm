@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esphome/core/component.h"
+#include "esphome/core/helpers.h"
 #include "esphome/components/uart/uart.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
@@ -9,6 +10,8 @@
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/select/select.h"
 
+#include <cmath>
+#include <functional>
 #include <vector>
 
 namespace esphome {
@@ -39,10 +42,30 @@ enum AutotermMode : uint8_t {
 // Heater family. The transport (frame/CRC/commands) is identical; only the
 // interpretation of a few status bytes differs. See PROTOCOL_5D.md.
 //   AIR_2D  : air heater  -> byte3 = intake air, byte4 = external/output air
-//   FLOW_5D : liquid heater-> byte3 = coolant,   byte4 = intake air, byte18 = water pump
+//   AIR_2D  : air heater    -> P0 main state, P9 operating state (8 = ventilation)
+//   FLOW_5D : liquid heater -> p0 main state, p4 coolant/water temperature
 enum AutotermModel : uint8_t {
   MODEL_AIR_2D = 0,
   MODEL_FLOW_5D = 1,
+};
+
+// Main state byte (status payload p0), shared by both families.
+enum AutotermRunState : uint8_t {
+  RUN_STATE_STANDBY = 0x00,
+  RUN_STATE_IGNITION = 0x01,
+  RUN_STATE_HEATING = 0x02,
+  RUN_STATE_SHUTDOWN = 0x03,  // shutdown or ventilation (2D: see op_state 8)
+  RUN_STATE_COOLDOWN = 0x04,
+};
+
+// Air 2D operating state (status payload P9).
+static const uint8_t AT_2D_OP_VENTILATION = 0x08;
+
+// Decoded status, handed to listeners (climate) after every 0x0F response.
+struct AutotermStatus {
+  uint8_t run_state;  // p0
+  uint8_t op_state;   // 2D: P9, 5D: 0
+  float coolant;      // 5D: p4 (verified), 2D: NAN
 };
 
 class Autoterm : public PollingComponent, public uart::UARTDevice {
@@ -58,7 +81,6 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   void set_voltage_sensor(sensor::Sensor *s) { this->voltage_sensor_ = s; }
   void set_core_temperature_sensor(sensor::Sensor *s) { this->core_temp_sensor_ = s; }
   void set_intake_temperature_sensor(sensor::Sensor *s) { this->intake_temp_sensor_ = s; }
-  void set_external_temperature_sensor(sensor::Sensor *s) { this->external_temp_sensor_ = s; }
   void set_coolant_temperature_sensor(sensor::Sensor *s) { this->coolant_temp_sensor_ = s; }
   void set_fan_setpoint_sensor(sensor::Sensor *s) { this->fan_setpoint_sensor_ = s; }
   void set_fan_actual_sensor(sensor::Sensor *s) { this->fan_actual_sensor_ = s; }
@@ -66,9 +88,23 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   void set_water_pump_binary_sensor(binary_sensor::BinarySensor *s) { this->water_pump_binary_ = s; }
   void set_run_state_text_sensor(text_sensor::TextSensor *s) { this->run_state_text_ = s; }
   void set_running_binary_sensor(binary_sensor::BinarySensor *s) { this->running_binary_ = s; }
+  // Temperature reported to the heater in the 0x11 keepalive (Air 2D, mode "By T panel").
+  void set_panel_temperature_sensor(sensor::Sensor *s) { this->panel_temp_sensor_ = s; }
+  // Flow 5D: allow the undecoded 2-byte start command (see PROTOCOL_5D.md).
+  void set_experimental_control(bool v) { this->experimental_control_ = v; }
+
+  AutotermModel get_model() const { return this->model_; }
+  bool get_experimental_control() const { return this->experimental_control_; }
+  sensor::Sensor *get_panel_temperature_sensor() const { return this->panel_temp_sensor_; }
+  void add_on_status_callback(std::function<void(const AutotermStatus &)> &&cb) {
+    this->status_callback_.add(std::move(cb));
+  }
 
   // High-level control (call from automations / climate)
   void request_status();
+  // Air 2D: 6-byte start {FF FF mode temp 00 power}.
+  // Flow 5D: EXPERIMENTAL 2-byte start {00 temp}, only with experimental_control
+  //          (mode and power are ignored).
   void start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power);
   void stop_heater();
   void set_target_temperature(uint8_t temperature_c);
@@ -105,11 +141,6 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
                         uint8_t pump_wait, uint8_t vehicle_en, uint8_t vehicle_temp,
                         uint8_t pump_engine, uint8_t pump_type, uint8_t sign_ch);
 
-#ifdef AUTOTERM_AS_CLIMATE
-  void set_climate(AutotermClimate *c) { this->climate_ = c; }
-  AutotermClimate *get_climate() { return this->climate_; }
-#endif
-
  protected:
   static uint16_t crc16_(const uint8_t *data, uint8_t len);
   void send_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len);
@@ -121,6 +152,7 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   void handle_settings_2d_(const uint8_t *p, uint8_t len);
   void handle_settings_5d_(const uint8_t *p, uint8_t len);
   static const char *run_state_to_string_(uint8_t p0);
+  bool require_model_(AutotermModel model, const char *what);
 
   std::vector<uint8_t> rx_buf_;
   AutotermModel model_{MODEL_AIR_2D};
@@ -128,7 +160,6 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   sensor::Sensor *voltage_sensor_{nullptr};
   sensor::Sensor *core_temp_sensor_{nullptr};
   sensor::Sensor *intake_temp_sensor_{nullptr};
-  sensor::Sensor *external_temp_sensor_{nullptr};
   sensor::Sensor *coolant_temp_sensor_{nullptr};
   sensor::Sensor *fan_setpoint_sensor_{nullptr};
   sensor::Sensor *fan_actual_sensor_{nullptr};
@@ -136,6 +167,9 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   binary_sensor::BinarySensor *water_pump_binary_{nullptr};
   text_sensor::TextSensor *run_state_text_{nullptr};
   binary_sensor::BinarySensor *running_binary_{nullptr};
+  sensor::Sensor *panel_temp_sensor_{nullptr};
+  bool experimental_control_{false};
+  CallbackManager<void(const AutotermStatus &)> status_callback_;
 
   // Air 2D settings entities (registered at boot via set_* methods)
   select::Select *air2d_mode_sel_{nullptr};
@@ -153,27 +187,7 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   switch_::Switch *flow5d_pump_engine_{nullptr};
   switch_::Switch *flow5d_pump_type_{nullptr};
   switch_::Switch *flow5d_sign_ch_{nullptr};
-
-#ifdef AUTOTERM_AS_CLIMATE
-  AutotermClimate *climate_{nullptr};
-#endif
 };
-
-#ifdef AUTOTERM_AS_CLIMATE
-#include "esphome/components/climate/climate.h"
-
-class AutotermClimate : public climate::Climate, public Component {
- public:
-  explicit AutotermClimate(Autoterm *autoterm) : autoterm_(autoterm) {}
-
-  void setup() override {}
-  void control(const climate::ClimateCall &call) override;
-  climate::ClimateTraits traits() override;
-
- private:
-  Autoterm *autoterm_;
-};
-#endif
 
 }  // namespace autoterm
 }  // namespace esphome

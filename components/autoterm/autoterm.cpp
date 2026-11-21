@@ -34,10 +34,14 @@ void Autoterm::update() {
   // Air 2D requires a 0x11 panel-temperature frame every cycle as keepalive.
   // Without it the heater gets stuck in Ignition and never transitions to Heating.
   if (this->model_ == MODEL_AIR_2D) {
-    uint8_t panel_temp = (this->intake_temp_sensor_ != nullptr && this->intake_temp_sensor_->has_state())
-                             ? (uint8_t) this->intake_temp_sensor_->state
-                             : 20;
-    this->report_panel_temperature(panel_temp);
+    // The heater echoes this value in status P3, so it must NOT be fed from the
+    // heater's own status (feedback loop). Default 20 C, clamped because casting
+    // a negative float to uint8_t is undefined behaviour.
+    float t = 20.0f;
+    if (this->panel_temp_sensor_ != nullptr && this->panel_temp_sensor_->has_state() &&
+        !std::isnan(this->panel_temp_sensor_->state))
+      t = this->panel_temp_sensor_->state;
+    this->report_panel_temperature((uint8_t) clamp<long>(lroundf(t), 0L, 255L));
   }
   this->request_status();
 }
@@ -119,7 +123,10 @@ void Autoterm::handle_status_(const uint8_t *p, uint8_t len) {
     this->handle_status_2d_(p, len);
 }
 
-// 2D (air) 19-byte payload. Indices verified against PROTOCOL.md captures.
+// 2D (air) 19-byte payload. Indices per PROTOCOL.md section 5:
+//   P0 main state  P3 echo of our 0x11 panel temp  P4 reserved (0x7F)
+//   P6 voltage/10  P8 heat exchanger  P9 op state  P11/P12 fan  P14 pump/100
+// The 2D status frame carries NO intake or external air temperature.
 void Autoterm::handle_status_2d_(const uint8_t *p, uint8_t len) {
   if (len < 19) {
     ESP_LOGW(TAG, "2D status frame too short (%u)", len);
@@ -131,21 +138,20 @@ void Autoterm::handle_status_2d_(const uint8_t *p, uint8_t len) {
   uint8_t fan_set = p[11];
   uint8_t fan_act = p[12];
   float fuel_hz = p[14] * 0.01f;
-  float intake = (float) (int8_t) p[3];   // intake air
-  float external = (float) (int8_t) p[4]; // external / output air
+  uint8_t op_state = p[9];
 
   if (this->voltage_sensor_ != nullptr) this->voltage_sensor_->publish_state(voltage);
   if (this->core_temp_sensor_ != nullptr) this->core_temp_sensor_->publish_state(core_temp);
-  if (this->intake_temp_sensor_ != nullptr) this->intake_temp_sensor_->publish_state(intake);
-  if (this->external_temp_sensor_ != nullptr) this->external_temp_sensor_->publish_state(external);
   if (this->fan_setpoint_sensor_ != nullptr) this->fan_setpoint_sensor_->publish_state(fan_set);
   if (this->fan_actual_sensor_ != nullptr) this->fan_actual_sensor_->publish_state(fan_act);
   if (this->fuel_pump_sensor_ != nullptr) this->fuel_pump_sensor_->publish_state(fuel_hz);
   if (this->run_state_text_ != nullptr) this->run_state_text_->publish_state(run_state_to_string_(p0));
   if (this->running_binary_ != nullptr) this->running_binary_->publish_state(p0 == 0x01 || p0 == 0x02);
 
-  ESP_LOGD(TAG, "[2D] mode=%u V=%.1f core=%.0f intake=%.0f ext=%.0f fan=%u/%u pump=%.2fHz",
-           p0, voltage, core_temp, intake, external, fan_act, fan_set, fuel_hz);
+  ESP_LOGD(TAG, "[2D] mode=%u op=%u V=%.1f core=%.0f panel_echo=%u fan=%u/%u pump=%.2fHz",
+           p0, op_state, voltage, core_temp, p[3], fan_act, fan_set, fuel_hz);
+
+  this->status_callback_.call(AutotermStatus{p0, op_state, NAN});
 }
 
 // Flow 5D (liquid) 18-byte payload. Byte map VERIFIED against real 2400-baud
@@ -177,6 +183,16 @@ void Autoterm::handle_status_5d_(const uint8_t *p, uint8_t len) {
 
   ESP_LOGD(TAG, "[5D] state=%u V=%.1f coolant=%.0f t3=%.0f core=%.0f glow=%u",
            p0, voltage, coolant, temp3, core_temp, glow);
+
+  this->status_callback_.call(AutotermStatus{p0, 0, coolant});
+}
+
+bool Autoterm::require_model_(AutotermModel model, const char *what) {
+  if (this->model_ == model)
+    return true;
+  ESP_LOGW(TAG, "%s is only supported on %s, ignored", what,
+           model == MODEL_FLOW_5D ? "Flow 5D" : "Air 2D");
+  return false;
 }
 
 const char *Autoterm::run_state_to_string_(uint8_t p0) {
@@ -266,26 +282,46 @@ void Autoterm::handle_settings_5d_(const uint8_t *p, uint8_t len) {
 void Autoterm::stop_heater() { this->send_frame_(AT_CMD_STOP, nullptr, 0); }
 
 void Autoterm::start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power) {
+  if (this->model_ == MODEL_FLOW_5D) {
+    // Only one capture exists: panel "AA 03 02 00 01 00 28" (0x28 = 40).
+    // Hypothesis: {00, target C}. Unverified, therefore opt-in only.
+    if (!this->experimental_control_) {
+      ESP_LOGW(TAG, "[5D] start ignored: control path undecoded, set experimental_control: true");
+      return;
+    }
+    uint8_t payload[2] = {0x00, temperature_c};
+    this->send_frame_(AT_CMD_START, payload, sizeof(payload));
+    ESP_LOGW(TAG, "[5D] EXPERIMENTAL start sent: 00 %02X (%u C)", temperature_c, temperature_c);
+    return;
+  }
   uint8_t payload[6] = {0xFF, 0xFF, mode, temperature_c, 0x00, power};
   this->send_frame_(AT_CMD_START, payload, sizeof(payload));
 }
 
 void Autoterm::set_target_temperature(uint8_t temperature_c) {
+  if (!this->require_model_(MODEL_AIR_2D, "set_target_temperature"))
+    return;
   uint8_t payload[6] = {0xFF, 0xFF, MODE_BY_PANEL_TEMP, temperature_c, 0x00, 0x05};
   this->send_frame_(AT_CMD_SETTINGS, payload, sizeof(payload));
 }
 
 void Autoterm::ventilate(uint8_t level) {
+  if (!this->require_model_(MODEL_AIR_2D, "ventilate"))
+    return;
   uint8_t payload[4] = {0xFF, 0xFF, level, 0x0F};
   this->send_frame_(AT_CMD_VENTILATE, payload, sizeof(payload));
 }
 
 void Autoterm::report_panel_temperature(uint8_t temperature_c) {
+  if (!this->require_model_(MODEL_AIR_2D, "report_panel_temperature"))
+    return;
   uint8_t payload[1] = {temperature_c};
   this->send_frame_(AT_CMD_PANEL_TEMP, payload, sizeof(payload));
 }
 
 void Autoterm::send_settings_air2d(uint8_t mode, uint8_t temperature_c, uint8_t power, uint8_t ventilation) {
+  if (!this->require_model_(MODEL_AIR_2D, "send_settings_air2d"))
+    return;
   uint8_t payload[6] = {0xFF, 0xFF, mode, temperature_c, ventilation, power};
   this->send_frame_(AT_CMD_SETTINGS, payload, sizeof(payload));
   ESP_LOGD(TAG, "[2D] settings: mode=0x%02X temp=%u power=%u vent=%u", mode, temperature_c, power, ventilation);
@@ -294,6 +330,8 @@ void Autoterm::send_settings_air2d(uint8_t mode, uint8_t temperature_c, uint8_t 
 void Autoterm::send_settings_5d(uint8_t twait_p, uint8_t warmup_auto, uint8_t twait_wu,
                                  uint8_t pump_wait, uint8_t vehicle_en, uint8_t vehicle_temp,
                                  uint8_t pump_engine, uint8_t pump_type, uint8_t sign_ch) {
+  if (!this->require_model_(MODEL_FLOW_5D, "send_settings_5d"))
+    return;
   uint8_t payload[9] = {twait_p, warmup_auto, twait_wu, pump_wait, vehicle_temp,
                         vehicle_en, pump_engine, pump_type, sign_ch};
   this->send_frame_(AT_CMD_SETTINGS_5D, payload, sizeof(payload));
@@ -304,10 +342,14 @@ void Autoterm::send_settings_5d(uint8_t twait_p, uint8_t warmup_auto, uint8_t tw
 void Autoterm::dump_config() {
   ESP_LOGCONFIG(TAG, "Autoterm (%s):",
                 this->model_ == MODEL_FLOW_5D ? "Flow 5D / liquid" : "Air 2D");
+  LOG_UPDATE_INTERVAL(this);
+  if (this->model_ == MODEL_FLOW_5D) {
+    ESP_LOGCONFIG(TAG, "  Experimental control: %s", YESNO(this->experimental_control_));
+  }
+  LOG_SENSOR("  ", "Panel temperature source", this->panel_temp_sensor_);
   LOG_SENSOR("  ", "Voltage", this->voltage_sensor_);
   LOG_SENSOR("  ", "Core temperature", this->core_temp_sensor_);
   LOG_SENSOR("  ", "Intake temperature", this->intake_temp_sensor_);
-  LOG_SENSOR("  ", "External temperature", this->external_temp_sensor_);
   LOG_SENSOR("  ", "Coolant temperature", this->coolant_temp_sensor_);
   LOG_SENSOR("  ", "Fan setpoint", this->fan_setpoint_sensor_);
   LOG_SENSOR("  ", "Fan actual", this->fan_actual_sensor_);
@@ -316,32 +358,6 @@ void Autoterm::dump_config() {
   LOG_TEXT_SENSOR("  ", "Run state", this->run_state_text_);
   LOG_BINARY_SENSOR("  ", "Running", this->running_binary_);
 }
-
-#ifdef AUTOTERM_AS_CLIMATE
-void AutotermClimate::control(const climate::ClimateCall &call) {
-  if (call.get_mode()) {
-    auto mode = *call.get_mode();
-    if (mode == climate::CLIMATE_MODE_HEAT) {
-      this->autoterm_->start_heater(MODE_BY_HEATER_TEMP, 40, 5);
-      this->mode = climate::CLIMATE_MODE_HEAT;
-    } else if (mode == climate::CLIMATE_MODE_OFF) {
-      this->autoterm_->stop_heater();
-      this->mode = climate::CLIMATE_MODE_OFF;
-    }
-  }
-  this->publish_state();
-}
-
-climate::ClimateTraits AutotermClimate::traits() {
-  auto traits = climate::ClimateTraits();
-  traits.set_supports_heat_mode(true);
-  traits.set_supports_off_mode(true);
-  traits.set_min_temperature(20.0f);
-  traits.set_max_temperature(60.0f);
-  traits.set_temperature_step(1.0f);
-  return traits;
-}
-#endif
 
 }  // namespace autoterm
 }  // namespace esphome
