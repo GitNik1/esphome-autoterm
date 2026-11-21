@@ -31,7 +31,7 @@ from esphome.const import (
 
 CODEOWNERS = ["@GitNik1"]
 DEPENDENCIES = ["uart"]
-AUTO_LOAD = ["sensor", "text_sensor", "binary_sensor"]
+AUTO_LOAD = ["sensor", "text_sensor", "binary_sensor", "number", "switch", "select"]
 MULTI_CONF = True
 
 autoterm_ns = cg.esphome_ns.namespace("autoterm")
@@ -111,6 +111,25 @@ CONFIG_SCHEMA = (
     .extend(cv.polling_component_schema("1s"))
     .extend(uart.UART_DEVICE_SCHEMA)
 )
+
+# Air 2D bus = 9600 baud, Flow 5D bus = 2400 baud (verified), both 8N1.
+MODEL_BAUD_RATES = {
+    "air_2d": 9600,
+    "flow_5d": 2400,
+}
+
+
+def _final_validate(config):
+    return uart.final_validate_device_schema(
+        "autoterm",
+        baud_rate=MODEL_BAUD_RATES[config[CONF_MODEL]],
+        data_bits=8,
+        parity="NONE",
+        stop_bits=1,
+    )(config)
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config):
