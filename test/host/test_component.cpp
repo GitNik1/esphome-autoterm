@@ -62,6 +62,7 @@ struct Rig {
     hub.set_fan_actual_sensor(&fan);
     hub.set_panel_temperature_sensor(&panel);
     climate.set_parent(&hub);
+    hub.update_interval = 0;  // no gap between our frames, see test_tx_gap() for that
     hub.setup();
     climate.setup();
   }
@@ -254,6 +255,51 @@ static void test_climate() {
     CHECK(r.climate.mode == climate::CLIMATE_MODE_FAN_ONLY);
     CHECK(r.climate.action == climate::CLIMATE_ACTION_FAN);
   }
+  {  // regulated by the sensor of the heater: other mode byte, intake air is shown
+    Rig r;
+    r.climate.set_use_heater_sensor(true);
+    r.feed(STANDBY);
+    CHECK(r.climate.current_temperature == 18);
+    const int published = r.climate.published;
+    r.feed(STANDBY);
+    CHECK(r.climate.published == published);
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 1, 0x14, 0, 5, 0, 0}));
+    climate::ClimateCall call;
+    call.target = 24.0f;
+    r.climate.perform(call);
+    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 2, 0xFF, 0xFF, 1, 24, 0, 5, 0, 0}));
+    r.feed(HEATING);
+    CHECK(r.climate.current_temperature == 12 && r.climate.mode == climate::CLIMATE_MODE_HEAT);
+    r.wait(10000);
+    CHECK(std::isnan(r.climate.current_temperature) && r.climate.mode == climate::CLIMATE_MODE_HEAT);
+    r.feed(HEATING);
+    CHECK(r.climate.current_temperature == 12);
+  }
+  {  // regulated by the sensor of the heater: panel_temperature is not mixed in
+    Autoterm hub;
+    AutotermClimate climate;
+    sensor::Sensor panel;
+    climate.set_parent(&hub);
+    CHECK(!(climate.get_traits().flags & climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE));
+    climate.set_use_heater_sensor(true);
+    CHECK(climate.get_traits().flags & climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
+    hub.set_panel_temperature_sensor(&panel);
+    climate.setup();
+    panel.publish_state(25);
+    CHECK(std::isnan(climate.current_temperature));
+    climate.set_use_heater_sensor(false);
+    CHECK(climate.get_traits().flags & climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
+  }
+  {  // regulated by panel_temperature: the intake air is not shown
+    Rig r;
+    r.feed(STANDBY);
+    CHECK(std::isnan(r.climate.current_temperature));
+    r.panel.publish_state(21.5f);
+    r.feed(HEATING);
+    r.wait(10000);
+    CHECK(r.climate.current_temperature == 21.5f);
+  }
   {  // HEAT on the 5D only with experimental_control
     Rig r(MODEL_FLOW_5D);
     r.set_mode(climate::CLIMATE_MODE_HEAT);
@@ -418,6 +464,8 @@ struct SettingsRig {
   bool ignore_ventilation = false;
   int lose_writes = 0, lose_reads = 0;
   size_t seen = 0;
+  uint32_t last_request = 0;
+  int ignored = 0;
 
   explicit SettingsRig(bool sync = true) {
     mode.set_parent(&hub);
@@ -488,10 +536,15 @@ struct SettingsRig {
       if (test_millis % 1000 == 0) hub.update();
       hub.loop();
       for (; seen < hub.tx.size(); seen++) {
-        if (alive) answer(hub.tx[seen]);
+        // A real Air 2D does not answer a request right behind another one.
+        const bool too_close = test_millis - last_request < 100;
+        last_request = test_millis;
+        ignored += too_close;
+        if (alive && !too_close) answer(hub.tx[seen]);
       }
     }
   }
+  void feed_stop_ack() { hub.rx.insert(hub.rx.end(), STOP_ACK.begin(), STOP_ACK.end()); }
   int writes() {
     int n = 0;
     for (auto &f : hub.tx) n += f[4] == 2 && f[2] == 6;
@@ -501,6 +554,13 @@ struct SettingsRig {
     int n = 0;
     for (auto &f : hub.tx) n += f == STOP;
     return n;
+  }
+  Bytes last(uint8_t cmd) {
+    Bytes found;
+    for (auto &f : hub.tx) {
+      if (f[4] == cmd) found = f;
+    }
+    return found;
   }
   int reads() {
     int n = 0;
@@ -548,7 +608,7 @@ static void test_settings() {
     SettingsRig r;
     r.run(2000);
     r.power.perform(7);
-    r.run(400);
+    for (int i = 0; i < 200 && r.writes() == 0; i++) r.run(10);
     CHECK(r.writes() == 1);
     r.power.perform(8);
     r.stop_at_target.perform(true);
@@ -617,21 +677,37 @@ static void test_settings() {
     r.run(3000);
     CHECK(r.stored == (Bytes{0xFF, 0xFF, 4, 20, 0, 5}) && r.shows("By power", 20, 5, false));
   }
-  {  // ventilation started a moment ago, the last status still says standby
+  // ventilation started a moment ago: at no point of the polling cycle an older status
+  // that still says standby lets a write slip in
+  for (uint32_t offset = 0; offset < 1000; offset += 10) {
     SettingsRig r;
     r.run(2000);
-    while (test_millis % 1000 != 100) r.run(10);
+    while (test_millis % 1000 != offset) r.run(10);
     r.hub.ventilate(9);
     r.power.perform(7);
-    r.run(800);
-    CHECK(r.writes() == 0);
+    r.run(3000);
+    CHECK(r.writes() == 0 && r.fan_level == 9 && r.ignored == 0);
+  }
+  // the same for the lock after a start
+  for (uint32_t offset = 0; offset < 1000; offset += 10) {
+    SettingsRig r;
+    r.run(2000);
+    while (test_millis % 1000 != offset) r.run(10);
+    r.start.press();
+    bool refused = true;
+    for (int i = 0; i < 200; i++) {
+      r.run(10);
+      refused &= !r.hub.ventilate(9);
+    }
+    CHECK(refused && r.status == RAMP_UP);
   }
   {  // the reply to a write only repeats it and does not count as confirmed
     SettingsRig r;
     r.accepts = false;
     r.run(2000);
     r.power.perform(9);
-    while (r.writes() == 0) r.run(10);
+    for (int i = 0; i < 200 && r.writes() == 0; i++) r.run(10);
+    CHECK(r.writes() == 1);
     r.run(100);
     r.alive = false;
     r.run(15000);
@@ -683,7 +759,8 @@ static void test_settings() {
     r.mode.perform(1);
     r.power.perform(7);
     r.start.press();
-    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 2, 0xF, 1, 7, 0, 0}));
+    r.run(300);
+    CHECK(r.last(1) == with_crc({0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 2, 0xF, 1, 7, 0, 0}));
     r.run(3000);
     CHECK(r.writes() == 0 && r.shows("By T panel", 15, 7, true));
     // a start from somewhere else (climate, lambda) is shown as well
@@ -694,22 +771,8 @@ static void test_settings() {
     r.run(1000);
     CHECK(r.shows("By T panel", 18, 5, false));
     r.stop.press();
-    CHECK(r.hub.tx.back() == STOP);
-  }
-  {  // settings frames never follow directly after another frame of ours
-    SettingsRig r;
-    uint32_t last = 0;
-    size_t n = 0;
-    bool ok = true;
-    for (int i = 0; i < 3000; i++) {
-      if (i == 500) r.power.perform(8);
-      r.run(10);
-      for (; n < r.hub.tx.size(); n++) {
-        if (r.hub.tx[n][4] == 2) ok &= test_millis - last >= AT_TX_GAP_MS;
-        last = test_millis;
-      }
-    }
-    CHECK(ok && r.stored[5] == 8);
+    r.run(300);
+    CHECK(r.sent_stops() == 1);
   }
   {  // an unknown mode is not shown and not written back
     SettingsRig r;
@@ -724,15 +787,74 @@ static void test_settings() {
     r.run(30000);
     CHECK(r.reads() == 0 && !r.power.published);
     r.hub.request_settings_air2d();
-    r.run(100);
+    r.run(400);
     CHECK(r.shows("By power", 15, 5, false));
     r.power.publish_state(9);  // edited in a menu, then discarded
     r.hub.request_settings_air2d();
-    r.run(100);
+    r.run(400);
     CHECK(r.power.state == 5);
     r.hub.send_settings_air2d(MODE_BY_HEATER_TEMP, 20, 3, 1);
     r.run(1000);
     CHECK(r.stored == (Bytes{0xFF, 0xFF, 1, 20, 1, 3}) && r.shows("By T heater", 20, 3, true));
+  }
+}
+
+// The heater ignores a request right behind another one.
+static void test_tx_gap() {
+  {  // both polls of a cycle are answered, no frame follows too early
+    SettingsRig r;
+    r.hub.update();
+    r.hub.update();
+    size_t n = r.hub.tx.size();
+    CHECK(n == 1);
+    uint32_t last = test_millis;
+    bool ok = true;
+    int polls[2] = {0, 0};
+    for (int i = 0; i < 3000; i++) {
+      if (i == 500) r.power.perform(8);
+      if (i == 1500) {  // everything at once
+        r.hub.ventilate(3);
+        r.stop.press();
+        r.start.press();
+      }
+      r.run(10);
+      for (; n < r.hub.tx.size(); n++) {
+        ok &= test_millis - last >= AT_TX_GAP_MS;
+        last = test_millis;
+        polls[0] += r.hub.tx[n][4] == 0x11;
+        polls[1] += r.hub.tx[n][4] == 0x0F;
+      }
+    }
+    CHECK(ok && r.ignored == 0);
+    CHECK(polls[0] >= 29 && polls[1] >= 29);
+    CHECK(r.stored[5] == 8 && r.status == RAMP_UP);  // the last command wins
+  }
+  {  // commands keep their order: a stop after a start still comes last
+    SettingsRig r;
+    r.run(2000);
+    r.start.press();
+    r.stop.press();
+    r.run(1500);
+    CHECK(r.status == STANDBY && r.sent_stops() == 1);
+  }
+  {  // no answers and fast polling do not fill the queue
+    SettingsRig r;
+    r.alive = false;
+    r.hub.update_interval = 100;
+    for (int i = 0; i < 600; i++) {
+      r.hub.update();
+      r.hub.update();
+      r.hub.update();
+      r.run(10);
+    }
+    const size_t n = r.hub.tx.size();
+    r.hub.stop_heater();
+    for (int i = 0; i < 10 && r.sent_stops() == 0; i++) r.run(10);
+    CHECK(r.sent_stops() == 1 && n < 200);
+    r.feed_stop_ack();
+    const size_t before = r.hub.tx.size();
+    r.run(900);
+    CHECK(r.hub.tx.size() - before <= 5);  // nothing piled up
   }
 }
 
@@ -759,7 +881,12 @@ struct VentRig : SettingsRig {
     for (auto &f : hub.tx) n += f[4] == cmd;
     return n;
   }
-  uint8_t level() { return hub.tx.back()[7]; }
+  // level of the last command, sent within one gap
+  uint8_t level() {
+    run(300);
+    const Bytes f = last(0x23);
+    return f.empty() ? 0 : f[7];
+  }
 };
 
 static void test_ventilation() {
@@ -785,13 +912,13 @@ static void test_ventilation() {
     r.run(2000);
     CHECK(!r.fan.state && r.count(0x23) == 0);
     r.fan.turn_on();
-    CHECK(r.count(0x23) == 1 && r.level() == 5 && r.fan.state);
+    CHECK(r.level() == 5 && r.count(0x23) == 1 && r.fan.state);
     r.run(5000);
     CHECK(r.fan.state && r.fan.speed == 5);
     r.fan.set_speed(1);
-    CHECK(r.count(0x23) == 2 && r.level() == 1);
+    CHECK(r.level() == 1 && r.count(0x23) == 2);
     r.fan.turn_on(9);
-    CHECK(r.count(0x23) == 3 && r.level() == 9);
+    CHECK(r.level() == 9 && r.count(0x23) == 3);
     r.run(5000);
     CHECK(r.fan.state && r.fan.speed == 9 && r.reads() == 0);
     r.fan.turn_off();
@@ -803,9 +930,10 @@ static void test_ventilation() {
     VentRig r;
     r.run(2000);
     r.fan.set_speed(3);
+    r.run(600);
     CHECK(r.count(0x23) == 0 && !r.fan.state);
     r.fan.turn_on();
-    CHECK(r.count(0x23) == 1 && r.level() == 3);
+    CHECK(r.level() == 3 && r.count(0x23) == 1);
   }
   {  // on and off in quick succession
     VentRig r;
@@ -823,10 +951,10 @@ static void test_ventilation() {
     r.run(2000);
     int published = r.fan.published;
     r.fan.turn_on(7);
-    CHECK(r.count(0x23) == 0 && !r.fan.state && r.fan.speed == 5 && r.fan.published == published + 1);
+    CHECK(!r.fan.state && r.fan.speed == 5 && r.fan.published == published + 1);
     r.fan.turn_off();
     r.run(3000);
-    CHECK(r.sent_stops() == 0 && r.climate.mode == climate::CLIMATE_MODE_HEAT);
+    CHECK(r.count(0x23) == 0 && r.sent_stops() == 0 && r.climate.mode == climate::CLIMATE_MODE_HEAT);
   }
   {  // heating started while the fan entity still shows on
     VentRig r;
@@ -875,6 +1003,7 @@ static void test_ventilation() {
     r.set_mode(climate::CLIMATE_MODE_HEAT);
     r.run(2000);
     r.set_mode(climate::CLIMATE_MODE_FAN_ONLY, climate::CLIMATE_FAN_HIGH);
+    r.run(600);
     CHECK(r.count(0x23) == 0 && r.climate.mode == climate::CLIMATE_MODE_HEAT);
     CHECK(r.climate.fan_mode == climate::CLIMATE_FAN_MEDIUM);
     r.set_mode(climate::CLIMATE_MODE_OFF);
@@ -882,10 +1011,12 @@ static void test_ventilation() {
     r.status = COOLDOWN;
     r.run(2000);
     r.set_mode(climate::CLIMATE_MODE_FAN_ONLY);
+    r.run(600);
     CHECK(r.count(0x23) == 0 && r.climate.mode == climate::CLIMATE_MODE_OFF);
     r.status = STANDBY;
     r.run(2000);
     r.set_mode(climate::CLIMATE_MODE_FAN_ONLY);
+    r.run(300);
     CHECK(r.count(0x23) == 1 && r.climate.mode == climate::CLIMATE_MODE_FAN_ONLY);
   }
   for (bool sync : {false, true}) {  // reboot while ventilating: the level is read
@@ -920,7 +1051,7 @@ static void test_ventilation() {
     r.run(1500);
     CHECK(r.reads() == 1);
     r.hub.request_settings_air2d();
-    r.run(100);
+    r.run(400);
     CHECK(r.mode.published);
   }
   {  // connection lost: keep showing on, off is still sent and repeated
@@ -950,6 +1081,7 @@ int main() {
   test_link();
   test_error();
   test_settings();
+  test_tx_gap();
   test_ventilation();
   std::printf("%d checks, %d failed\n", checks, failed);
   return failed != 0;

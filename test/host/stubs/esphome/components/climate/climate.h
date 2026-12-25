@@ -9,7 +9,8 @@ enum : uint32_t { CLIMATE_SUPPORTS_ACTION = 1, CLIMATE_SUPPORTS_CURRENT_TEMPERAT
 
 struct ClimateTraits {
   std::vector<ClimateMode> modes;
-  void add_feature_flags(uint32_t) {}
+  uint32_t flags{0};
+  void add_feature_flags(uint32_t f) { flags |= f; }
   void add_supported_mode(ClimateMode m) { modes.push_back(m); }
   void set_supported_fan_modes(std::initializer_list<ClimateFanMode>) {}
   void set_visual_min_temperature(float) {}
@@ -38,7 +39,9 @@ struct Climate {
   float target_temperature{NAN};
   float current_temperature{NAN};
   optional<ClimateFanMode> fan_mode;
-  void publish_state() {}
+  int published{0};
+  void publish_state() { published++; }
+  ClimateTraits get_traits() { return traits(); }
   void perform(const ClimateCall &call) { control(call); }
 
  protected:

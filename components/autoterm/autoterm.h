@@ -66,7 +66,8 @@ static const uint32_t AT_SETTINGS_INTERVAL_MS = 10000;
 static const uint32_t AT_SETTINGS_FIRST_READ_MS = 2000;
 static const uint32_t AT_SETTINGS_REPLY_MS = 1000;
 static const uint8_t AT_SETTINGS_ATTEMPTS = 3;
-// Settings frames keep this distance to our previous frame (strict request/response bus).
+// The heater handles one request at a time: a request right behind another one is ignored
+// (seen on an Air 2D), so all our frames keep this distance.
 static const uint32_t AT_TX_GAP_MS = 300;
 
 // Heater family. The transport (frame/CRC) is identical, the status layout and
@@ -107,6 +108,7 @@ enum class AutotermPhase : uint8_t {
 struct AutotermStatus {
   AutotermPhase phase;
   float coolant;  // 5D: p4 (verified), 2D: NAN
+  float intake;   // 2D: P3, sensor of the heater itself, 5D: NAN
 };
 
 class Autoterm : public PollingComponent, public uart::UARTDevice {
@@ -203,6 +205,8 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
  protected:
   static uint16_t crc16_(const uint8_t *data, uint8_t len);
   void send_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len);
+  void send_next_();
+  bool start_waiting_() const;
   void parse_buffer_();
   void resync_();
   void handle_frame_(const uint8_t *frame);
@@ -229,6 +233,7 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   void publish_settings_();
 
   std::vector<uint8_t> rx_buf_;
+  std::vector<std::vector<uint8_t>> tx_queue_;  // frames waiting for the gap
   AutotermModel model_{MODEL_AIR_2D};
 
   sensor::Sensor *voltage_sensor_{nullptr};

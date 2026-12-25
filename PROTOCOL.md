@@ -27,6 +27,9 @@ AA | SRC | LEN | 00 | CMD | PAYLOAD[LEN] | CRC_HI | CRC_LO
 | CRC     | 2    | **CRC16-MODBUS** over all bytes from `AA` up to the CRC |
 
 - Strict request → response, about one message per second (a mix of `11`, `02` and `0F`).
+- The heater handles **one request at a time**: with `11` and `0F` sent back to back, an Air 2D
+  answered only the `11`, in every cycle. The component keeps 300 ms between its frames, with
+  that the same heater answers every request.
 - UART 9600 baud, 8N1, **5 V** level: an ESP needs a level shifter to 3.3 V.
 - The CRC (poly `A001`, init `FFFF`) is appended **high byte first**. Example:
   `AA 03 00 00 0F` has the CRC `587C` and is sent as `AA 03 00 00 0F 58 7C`.
@@ -118,7 +121,7 @@ frame (Abs = P + 5).
 | P15     | 20    | unknown                     | always `00`                                              | – |
 | P16     | 21    | unknown                     | always equal to P14                                      | low |
 | **P17** | 22    | **Glow plug**               | high during ignition, `00` at full power                 | qualitative |
-| P18     | 23    | unknown                     | always `60`                                              | – |
+| P18     | 23    | unknown                     | `60` in all captures, `61` seen once later in standby    | – |
 
 Notes:
 
@@ -203,10 +206,13 @@ Ventilation:  AA,4,13,0,F, 3,23,0,12,7F,0,83,1,24,8,0,41,42,0,0,0,0,0,60, ..   (
    heater stays in ignition (reproduced). The component sends 20 °C if no
    `panel_temperature` sensor is configured.
 7. **Error codes (P2)**: needs a capture of a real fault.
-8. **Ventilation levels** other than 5, 6 and 7 have not been captured.
-9. **Writing settings (`02`)** from the component is implemented but not confirmed on a
-   heater. The frames are identical to those of the panel, which only changed TEMP in the
-   captures. Needed: a check of MODE, VENT and POWER.
+8. **MODE `01` (heater temp)**: never captured. That the heater then regulates against its
+   intake air (P3) is taken from other notes. P3 fell from 18 to 11 °C while heating in
+   `2d_heating_until_warm.txt`, so it depends on where the heater draws its air from.
+9. **Ventilation levels** other than 5, 6 and 7 have not been captured.
+10. **Writing settings (`02`)** from the component is implemented but not confirmed on a
+    heater. The frames are identical to those of the panel, which only changed TEMP in the
+    captures. Needed: a check of MODE, VENT and POWER.
 
 ---
 

@@ -179,10 +179,19 @@ the 5D with a warning; `stop_heater()` always works.
 ```yaml
 climate:
   - platform: autoterm
-    autoterm_id: heater      # Air 2D: OFF / HEAT (By T panel, 1–30 °C) / FAN_ONLY
+    autoterm_id: heater      # Air 2D: OFF / HEAT (1–30 °C) / FAN_ONLY
     name: "Heater"           #         fan LOW/MEDIUM/HIGH = ventilation level 3/6/9
     power: 5                 # 2D power byte for start/settings
+    temperature_source: panel  # Air 2D: panel (default) or heater
 ```
+
+On the Air 2D, `temperature_source` selects the room temperature the heater regulates against
+and the climate shows:
+
+| `temperature_source` | Sensor | Heater mode |
+|---|---|---|
+| `panel` | `panel_temperature` of the hub, which must be set. Without it the heater always gets 20 °C and cannot regulate. | By T panel |
+| `heater` | The heater's own sensor in the intake air, no extra sensor needed. Only useful if the heater draws its air from the room. Not yet tested on a heater. | By T heater |
 
 On the Flow 5D the climate shows the coolant temperature and heating action;
 it offers HEAT (target 20–90 °C) only with `experimental_control: true`. The
@@ -243,9 +252,10 @@ Flow 5D.
 "By T panel" regulates against `panel_temperature`. Without that option the heater always
 gets 20 °C.
 
-The climate always uses "By T panel" with its own target and `power` and turns
-`stop_at_target` off. These entities then show the values of the climate. Use the climate to
-heat to a room temperature, and these entities to choose mode and power yourself.
+The climate uses "By T panel" or "By T heater" (see [Climate](#climate)) with its own target
+and `power` and turns `stop_at_target` off. These entities then show the values of the climate.
+Use the climate to heat to a room temperature, and these entities to choose mode and power
+yourself.
 
 ### Ventilation
 

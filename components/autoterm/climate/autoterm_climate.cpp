@@ -29,7 +29,7 @@ void AutotermClimate::setup() {
   if (restore.has_value() && !std::isnan(restore->target_temperature))
     this->target_temperature = restore->target_temperature;
 
-  if (is2d) {
+  if (is2d && !this->use_heater_sensor_) {
     sensor::Sensor *panel = this->parent_->get_panel_temperature_sensor();
     if (panel != nullptr) {
       if (panel->has_state())
@@ -49,7 +49,7 @@ climate::ClimateTraits AutotermClimate::traits() {
   auto traits = climate::ClimateTraits();
   const bool is2d = this->is_2d_();
   uint32_t flags = climate::CLIMATE_SUPPORTS_ACTION;
-  if (!is2d || this->parent_->get_panel_temperature_sensor() != nullptr)
+  if (!is2d || this->use_heater_sensor_ || this->parent_->get_panel_temperature_sensor() != nullptr)
     flags |= climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE;
   traits.add_feature_flags(flags);
 
@@ -116,10 +116,10 @@ void AutotermClimate::control(const climate::ClimateCall &call) {
 
     case climate::CLIMATE_MODE_HEAT:
       if (old_mode != climate::CLIMATE_MODE_HEAT) {
-        this->parent_->start_heater(MODE_BY_PANEL_TEMP, this->target_byte_(), this->power_);
+        this->parent_->start_heater(this->heat_mode_(), this->target_byte_(), this->power_);
       } else if (this->target_temperature != old_target) {
         if (is2d) {
-          this->parent_->send_settings_air2d(MODE_BY_PANEL_TEMP, this->target_byte_(), this->power_, 0);
+          this->parent_->send_settings_air2d(this->heat_mode_(), this->target_byte_(), this->power_, 0);
         } else {
           // 5D: no decoded settings path for the target, re-send the start.
           this->parent_->start_heater(0, this->target_byte_(), 0);
@@ -154,10 +154,10 @@ void AutotermClimate::on_status_(const AutotermStatus &st) {
   const bool is2d = this->is_2d_();
   bool changed = false;
 
-  // Connection lost: keep mode and action (the flame may still be on), only the
-  // coolant temperature of the 5D is dropped.
+  // Connection lost: keep mode and action (the flame may still be on), only a
+  // temperature measured by the heater is dropped.
   if (st.phase == AutotermPhase::NO_CONNECTION) {
-    if (!is2d) {
+    if (!is2d || this->use_heater_sensor_) {
       this->current_temperature = NAN;
       this->publish_state();
     }
@@ -213,9 +213,10 @@ void AutotermClimate::on_status_(const AutotermStatus &st) {
     }
   }
 
-  // --- current temperature (5D: coolant) ---
-  if (!is2d && !std::isnan(st.coolant) && st.coolant != this->current_temperature) {
-    this->current_temperature = st.coolant;
+  // --- current temperature measured by the heater (5D: coolant, 2D: intake air) ---
+  const float measured = is2d ? (this->use_heater_sensor_ ? st.intake : NAN) : st.coolant;
+  if (!std::isnan(measured) && measured != this->current_temperature) {
+    this->current_temperature = measured;
     changed = true;
   }
 
@@ -228,6 +229,7 @@ void AutotermClimate::dump_config() {
   ESP_LOGCONFIG(TAG, "  Model: %s", this->is_2d_() ? "Air 2D" : "Flow 5D");
   if (this->is_2d_()) {
     ESP_LOGCONFIG(TAG, "  Power: %u", this->power_);
+    ESP_LOGCONFIG(TAG, "  Temperature source: %s", this->use_heater_sensor_ ? "heater" : "panel");
   } else {
     ESP_LOGCONFIG(TAG, "  HEAT: %s", this->heat_allowed_() ? "EXPERIMENTAL" : "disabled (status only)");
   }

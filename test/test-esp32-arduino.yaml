@@ -80,6 +80,7 @@ climate:
     autoterm_id: heater_2d
     name: "Air Heater"
     power: 5
+    temperature_source: heater
   - platform: autoterm
     autoterm_id: heater_5d
     name: "Water Heater"
