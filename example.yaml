@@ -17,15 +17,13 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
 
-# 1) Load the external component from the local folder.
+# 1) Load the external component from GitHub.
 external_components:
-  - source:
-      type: local
-      path: components
+  - source: github://GitNik1/esphome-autoterm@main
     components: [autoterm]
 
 # 2) UART to the heater. 5V bus -> use a level shifter to the ESP32!
-#    Baud rate: the panel auto-negotiates; 9600 is the common default.
+#    Air 2D = 9600 baud, Flow 5D = 2400 baud.
 uart:
   id: heater_uart
   tx_pin: GPIO17
@@ -51,31 +49,44 @@ autoterm:
     name: "Heater State"
   running:
     name: "Heater Running"
+  connected:
+    name: "Heater Connected"
+  error:
+    name: "Heater Error"
 
-# 4) Example control buttons wired to the high-level methods.
-button:
-  - platform: template
-    name: "Heater Start (22C, panel mode)"
-    on_press:
-      - lambda: 'id(heater).start_heater(autoterm::MODE_BY_PANEL_TEMP, 22, 5);'
-
-  - platform: template
-    name: "Heater Stop"
-    on_press:
-      - lambda: 'id(heater).stop_heater();'
-
-  - platform: template
-    name: "Ventilate level 6"
-    on_press:
-      - lambda: 'id(heater).ventilate(6);'
+# 4) Settings of the heater (Air 2D). The values are read from the heater, so there
+#    are no initial values here.
+select:
+  - platform: autoterm
+    autoterm_id: heater
+    mode:
+      name: "Heater Mode"
 
 number:
-  - platform: template
-    name: "Heater Target Temperature"
-    min_value: 8
-    max_value: 30
-    step: 1
-    optimistic: true
-    unit_of_measurement: "°C"
-    on_value:
-      - lambda: 'id(heater).set_target_temperature((uint8_t) x);'
+  - platform: autoterm
+    autoterm_id: heater
+    target_temperature:
+      name: "Heater Target Temperature"
+    power:
+      name: "Heater Power"
+
+switch:
+  - platform: autoterm
+    autoterm_id: heater
+    stop_at_target:
+      name: "Heater Stop at Target"
+
+# 5) Start (with the settings above) and stop.
+button:
+  - platform: autoterm
+    autoterm_id: heater
+    start:
+      name: "Heater Start"
+    stop:
+      name: "Heater Stop"
+
+# 6) Ventilation without heating, level 1-9.
+fan:
+  - platform: autoterm
+    autoterm_id: heater
+    name: "Heater Ventilation"

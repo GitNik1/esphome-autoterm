@@ -31,8 +31,16 @@ function BuildFrame([byte]$cmd, [byte[]]$payload) {
   return (($f | ForEach-Object { $_.ToString('X').ToUpper() }) -join ",")
 }
 
-function StateStr([int]$p0) {
-  switch ($p0) { 0 {"Standby"} 1 {"Ignition"} 2 {"Heating"} 3 {"Shutdown / Ventilation"} 4 {"Cooldown"} default {"Unknown"} }
+# decode_phase(): major state p0, minor state p1
+function StateStr([int]$p0, [int]$p1) {
+  switch ($p0) {
+    0 { "Standby" }
+    1 { "Ignition" }
+    2 { if ($p1 -eq 4) { "Heating" } else { "Ignition" } }
+    3 { if ($p1 -eq 0x23) { "Ventilation" } elseif ($p1 -eq 4) { "Shutdown" } else { "Heating" } }
+    4 { "Cooldown" }
+    default { "Unknown" }
+  }
 }
 
 # int8: 0..127 stay, 128..255 wrap to negative (matches (int8_t) cast in C++)
@@ -50,8 +58,8 @@ function DecodeStatus($frameStr, $model = "air_2d") {
     # 18-byte liquid layout, verified against real captures.
     [pscustomobject]@{
       crcOk   = $crcOk
-      state   = StateStr $p[0]
-      voltage = [math]::Round((($p[5] -shl 8) -bor $p[6]) * 0.1, 1)
+      state   = StateStr $p[0] $p[1]
+      voltage = [math]::Round((([int]$p[5] -shl 8) -bor $p[6]) * 0.1, 1)
       coolant = S8 $p[4]            # verified = water temp
       t3      = S8 $p[3]
       core    = S8 $p[7]
@@ -60,17 +68,17 @@ function DecodeStatus($frameStr, $model = "air_2d") {
     }
   } else {
     # 19-byte air layout.
+    $state = StateStr $p[0] $p[1]
     [pscustomobject]@{
       crcOk   = $crcOk
-      state   = StateStr $p[0]
-      voltage = [math]::Round($p[6] * 0.1, 1)
-      core    = $p[8]
+      state   = $state
+      voltage = [math]::Round((([int]$p[5] -shl 8) -bor $p[6]) * 0.1, 1)
+      core    = (([int]$p[7] -shl 8) -bor $p[8]) - 273   # Kelvin
       fanSet  = $p[11]
       fanAct  = $p[12]
       fuelHz  = [math]::Round($p[14] * 0.01, 2)
       intake  = S8 $p[3]
-      external = S8 $p[4]
-      running = ($p[0] -eq 1 -or $p[0] -eq 2)
+      running = ($state -eq "Ignition" -or $state -eq "Heating")
     }
   }
 }
@@ -87,44 +95,51 @@ function BuildStatusFrame([byte[]]$payload) {
 }
 
 "=== RX: decode real heater status frames (0x0F) ==="
-"`n-- Standby (settings.txt) --"
+"`n-- Standby (2d_settings.txt) --"
 $d = DecodeStatus "AA,4,13,0,F,0,1,0,12,7F,0,83,1,25,0,0,0,0,0,0,0,0,0,60,73,81"
 Check "crc valid"   $d.crcOk   "True"
 Check "state"       $d.state   "Standby"
 Check "voltage (V)" $d.voltage "13.1"
-Check "core (C)"    $d.core    "37"
+Check "core (C)"    $d.core    "20"
 Check "running"     $d.running "False"
 
-"`n-- Heating full power (heizen bis warm.txt) --"
+"`n-- Ramp-up 2.4 (2d_heating_until_warm.txt) --"
 $d = DecodeStatus "AA,4,13,0,F,2,4,0,A,7F,0,80,1,92,1,0,46,46,0,96,0,96,0,60,53,F1"
 Check "crc valid"   $d.crcOk   "True"
 Check "state"       $d.state   "Heating"
 Check "voltage (V)" $d.voltage "12.8"
-Check "core (C)"    $d.core    "146"
+Check "core (C)"    $d.core    "129"
 Check "fan set/act" "$($d.fanSet)/$($d.fanAct)" "70/70"
 Check "fuel (Hz)"   $d.fuelHz  "1.5"
 Check "running"     $d.running "True"
 
-"`n-- Cooldown (cooling down.txt) --"
+"`n-- Regular heating 3.0, follows 2.4 without a stop (2d_heating_until_warm.txt) --"
+$d = DecodeStatus "AA,4,13,0,F,3,0,0,C,7F,0,7F,1,A1,4,0,46,46,0,96,0,96,0,60,96,BA"
+Check "crc valid"   $d.crcOk   "True"
+Check "state"       $d.state   "Heating"
+Check "core (C)"    $d.core    "144"
+Check "fuel (Hz)"   $d.fuelHz  "1.5"
+Check "running"     $d.running "True"
+
+"`n-- Cooldown (2d_cooldown.txt) --"
 $d = DecodeStatus "AA,4,13,0,F,4,0,0,D,7F,0,74,1,A2,5,0,46,47,0,0,0,0,35,60,D9,25"
 Check "crc valid"   $d.crcOk   "True"
 Check "state"       $d.state   "Cooldown"
-Check "core (C)"    $d.core    "162"
+Check "core (C)"    $d.core    "145"
 Check "fuel off"    $d.fuelHz  "0"
 
-"`n-- Ventilation (lüfter auf 70 pro.txt) --"
+"`n-- Ventilation (2d_ventilation_level_6.txt) --"
 $d = DecodeStatus "AA,4,13,0,F,3,23,0,F,7F,0,82,1,22,8,0,41,42,0,0,0,0,0,60,FB,98"
 Check "crc valid"   $d.crcOk   "True"
-Check "state"       $d.state   "Shutdown / Ventilation"
+Check "state"       $d.state   "Ventilation"
 Check "fan set/act" "$($d.fanSet)/$($d.fanAct)" "65/66"
 
-"`n-- 2D byte3/4 = intake / external air (real heating frame) --"
+"`n-- 2D P3 = intake air (panel reported 14-15 C at that time) --"
 $d = DecodeStatus "AA,4,13,0,F,2,4,0,A,7F,0,80,1,92,1,0,46,46,0,96,0,96,0,60,53,F1" "air_2d"
 Check "intake (C)"   $d.intake   "10"
-Check "external n/c" $d.external  "127"
 
 "`n=== RX (5D): REAL Flow 5D captures @2400 baud (model=flow_5d) ==="
-"`n-- 5D standby (Startup_new.txt) - water 27C confirmed --"
+"`n-- 5D standby (5d_startup.txt) - water 27C confirmed --"
 $d = DecodeStatus "AA,04,12,00,0F,00,01,00,1C,1B,00,7A,1A,00,00,01,2A,00,00,00,00,00,00,3D,55" "flow_5d"
 Check "crc valid"     $d.crcOk    "True"
 Check "state"         $d.state    "Standby"
@@ -133,9 +148,10 @@ Check "coolant=27C"   $d.coolant  "27"
 Check "glow off"      $d.glow     "False"
 Check "running"       $d.running  "False"
 
-"`n-- 5D preheat/ignition (heater start_new.txt) --"
+"`n-- 5D preheat/ignition (5d_heater_start.txt) --"
 $d = DecodeStatus "AA,04,12,00,0F,02,01,00,1C,1B,00,77,1A,00,00,01,2A,FF,00,00,00,00,00,59,0D" "flow_5d"
 Check "crc valid"     $d.crcOk    "True"
+Check "state"         $d.state    "Ignition"
 Check "voltage drop"  $d.voltage  "11.9"
 Check "coolant=27C"   $d.coolant  "27"
 Check "glow ON"       $d.glow     "True"
@@ -158,4 +174,4 @@ Check "ventilate(6)"                (BuildFrame 0x23 @(0xFF,0xFF,0x06,0x0F))    
 Check "report_panel_temperature(18)" (BuildFrame 0x11 @(0x12))                   "AA,3,1,0,11,12,B0,D1"
 
 "`n==============================================="
-if ($script:fail -eq 0) { "RESULT: ALL TESTS PASSED" } else { "RESULT: $script:fail TEST(S) FAILED" }
+if ($script:fail -eq 0) { "RESULT: ALL TESTS PASSED" } else { "RESULT: $script:fail TEST(S) FAILED"; exit 1 }

@@ -9,6 +9,7 @@ PROTOCOL_5D.md (5D) in the repo root.
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
+import esphome.final_validate as fv
 from esphome.components import (
     binary_sensor,
     sensor,
@@ -18,9 +19,11 @@ from esphome.components import (
 from esphome.const import (
     CONF_ID,
     CONF_MODEL,
+    DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_FREQUENCY,
     DEVICE_CLASS_TEMPERATURE,
     DEVICE_CLASS_VOLTAGE,
+    ENTITY_CATEGORY_DIAGNOSTIC,
     ICON_FAN,
     STATE_CLASS_MEASUREMENT,
     UNIT_CELSIUS,
@@ -53,6 +56,8 @@ CONF_FUEL_PUMP = "fuel_pump"
 CONF_WATER_PUMP = "water_pump"
 CONF_RUN_STATE = "run_state"
 CONF_RUNNING = "running"
+CONF_CONNECTED = "connected"
+CONF_ERROR = "error"
 CONF_AS_CLIMATE = "as_climate"
 CONF_AUTOTERM_ID = "autoterm_id"
 CONF_PANEL_TEMPERATURE = "panel_temperature"
@@ -88,13 +93,12 @@ CONFIG_SCHEMA = (
                 state_class=STATE_CLASS_MEASUREMENT,
             ),
             cv.Optional(CONF_CORE_TEMPERATURE): _temperature_schema(),
-            # Flow 5D only: p3, ~28 C, meaning still tentative. The Air 2D status
-            # frame has no intake temperature (P3 is the echo of our 0x11 frame).
+            # p3. Air 2D: intake air. Flow 5D: ~28 C, meaning still tentative.
             cv.Optional(CONF_INTAKE_TEMPERATURE): _temperature_schema(),
-            # Air 2D P4 is a constant 0x7F, there is no external temperature.
+            # Air 2D P4: 0x7F in all captures = no external sensor connected.
             cv.Optional(CONF_EXTERNAL_TEMPERATURE): cv.invalid(
-                "external_temperature was removed: the Air 2D status byte is a constant "
-                "(0x7F), not a temperature. Use panel_temperature for a cabin sensor."
+                "external_temperature is not supported: no capture with a connected "
+                "external sensor exists. Use panel_temperature for a cabin sensor."
             ),
             # Flow 5D only: p4 = coolant / water temperature (verified).
             cv.Optional(CONF_COOLANT_TEMPERATURE): _temperature_schema(),
@@ -110,6 +114,15 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_WATER_PUMP): binary_sensor.binary_sensor_schema(),
             cv.Optional(CONF_RUN_STATE): text_sensor.text_sensor_schema(),
             cv.Optional(CONF_RUNNING): binary_sensor.binary_sensor_schema(),
+            # off when the heater has not answered for 10 s (at least 5 polls)
+            cv.Optional(CONF_CONNECTED): binary_sensor.binary_sensor_schema(
+                device_class=DEVICE_CLASS_CONNECTIVITY,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            # "OK" or "<code>: <meaning>" (status p2)
+            cv.Optional(CONF_ERROR): text_sensor.text_sensor_schema(
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
             # Air 2D: sensor reported to the heater in the 0x11 keepalive
             # (regulation in mode "By T panel", current temperature of the climate).
             cv.Optional(CONF_PANEL_TEMPERATURE): cv.use_id(sensor.Sensor),
@@ -134,12 +147,6 @@ MODEL_BAUD_RATES = {
 
 def _final_validate(config):
     model = config[CONF_MODEL]
-    if model == "air_2d" and CONF_INTAKE_TEMPERATURE in config:
-        raise cv.Invalid(
-            "intake_temperature is not available on air_2d: status P3 is only the "
-            "echo of the 0x11 panel temperature. Use panel_temperature instead.",
-            path=[CONF_INTAKE_TEMPERATURE],
-        )
     if model == "flow_5d" and CONF_PANEL_TEMPERATURE in config:
         raise cv.Invalid(
             "panel_temperature is only used by air_2d (0x11 keepalive)",
@@ -160,6 +167,26 @@ def _final_validate(config):
 
 
 FINAL_VALIDATE_SCHEMA = _final_validate
+
+
+def final_validate_air_2d_only(*keys):
+    """For the platforms: reject ``keys`` (or the whole platform) when the hub is not an Air 2D."""
+
+    def validator(config):
+        full_config = fv.full_config.get()
+        hub_path = full_config.get_path_for_id(config[CONF_AUTOTERM_ID])[:-1]
+        if full_config.get_config_for_path(hub_path)[CONF_MODEL] != "air_2d":
+            if not keys:
+                raise cv.Invalid(
+                    "this platform is only supported by air_2d",
+                    path=[CONF_AUTOTERM_ID],
+                )
+            for key in keys:
+                if key in config:
+                    raise cv.Invalid(f"{key} is only supported by air_2d", path=[key])
+        return config
+
+    return validator
 
 
 async def to_code(config):
@@ -219,6 +246,18 @@ async def to_code(config):
         cg.add(
             var.set_running_binary_sensor(
                 await binary_sensor.new_binary_sensor(config[CONF_RUNNING])
+            )
+        )
+    if CONF_CONNECTED in config:
+        cg.add(
+            var.set_connected_binary_sensor(
+                await binary_sensor.new_binary_sensor(config[CONF_CONNECTED])
+            )
+        )
+    if CONF_ERROR in config:
+        cg.add(
+            var.set_error_text_sensor(
+                await text_sensor.new_text_sensor(config[CONF_ERROR])
             )
         )
 

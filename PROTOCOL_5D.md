@@ -2,7 +2,7 @@
 
 > **Status: verified against real captures (standby + ignition).** The frame
 > transport and the static status bytes below are confirmed from first-hand
-> 2400-baud bus captures (see [`docs/logs/`](docs/logs/), files `*_new`). The
+> 2400-baud bus captures (see [`docs/logs/`](docs/logs/), files `5d_*`). The
 > *dynamic* run bytes (fan, fuel pump, water pump, flame temp) are still 0 in the
 > available captures and need a **steady-state heating capture** to locate.
 
@@ -19,7 +19,7 @@ status payload is **18 bytes (LEN 0x12), not 19**, with a different byte layout.
 | CRC16-MODBUS, HI-then-LO | yes | **same** | verified |
 | Panel status poll | `AA 03 00 00 0F 58 7C` | **identical** | verified |
 | Status payload length | 19 | **18** | verified |
-| Supply voltage | byte 6 | **bytes 5–6 (uint16 BE) /10** | verified |
+| Supply voltage | bytes 5–6 (uint16 BE) /10 | same | verified |
 | Water/coolant temp | n/a | **byte 4** | verified (=27 °C) |
 | Glow-plug / ignition flag | byte 17 | **byte 12** | verified |
 | Fan / fuel / water-pump bytes | 11/12/14 | **unknown (need heating capture)** | open |
@@ -54,7 +54,9 @@ AA | SRC | LEN | 00 | CMD | PAYLOAD[LEN] | CRC16_HI | CRC16_LO
 | 0x1C | Handshake | ↔ | 0 | Power-up init |
 | 0x23 | Ventilation | →H | 4 | Fan-only mode |
 
-### Start / Settings (0x01 / 0x02) — 6-byte payload (unchanged)
+### Start / Settings (0x01 / 0x02) — 6-byte payload of the 2D, for comparison
+
+The 5D panel uses a different start payload, see [Control commands](#control-commands--partially-captured-not-yet-decoded).
 
 | Off | Field | Notes |
 |----|-------|-------|
@@ -109,7 +111,8 @@ ignition:  AA 04 12 00 0F | 02 01 00 1C 1B 00 77 1A 00 00 01 2A FF 00 00 00 00 0
 
 ## Error codes relevant to liquid heaters
 
-Same table as 2D **plus liquid-only faults**:
+Same table as the 2D, see [`PROTOCOL.md`](PROTOCOL.md#error-codes). The entries that matter most
+on a liquid heater:
 
 | Code | Description |
 |---|---|
@@ -129,13 +132,18 @@ HEATER AA 04 02 00 01 00 28 90 38      ack
 ```
 
 `0x28`=40 — meaning (mode? target? combined) unknown from a single sample. The
-component's `start_heater()` still emits the 2D 6-byte form, so **do not use the
-5D control path yet** — capture several start/stop/set-temp actions first.
+component assumes `00 <target °C>` and sends this 2-byte form only with
+`experimental_control: true`. Without the option, start commands are ignored with a
+warning. Stop (`0x03`, no payload) is always sent and repeated until the heater
+acknowledges it or reports standby or cooldown.
+
+Right after the first start frame the heater also sent `AA 02 00 00 04 63 3C` (`SRC` = `0x02`,
+`CMD` = `0x04`, no payload). Its meaning is unknown, the component ignores it.
 
 ## Settings (CMD `0x20`) — 9-byte payload, PARTIALLY VERIFIED
 
 The 5D uses **CMD `0x20`** for settings — different from the Air 2D's CMD `0x02`.
-Sniffer (`settings_new.txt`, 2400 baud):
+Capture at 2400 baud (not included in `docs/logs/`):
 
 ```
 PANEL  AA 03 00 00 20 84 3D           ← poll (len 0)
@@ -167,13 +175,13 @@ Payload byte map (derived from PU-27 manual + default values in echo):
    bytes (bytes 8–17, all zero in standby + ignition).
 2. Identify byte 3 (~28 °C) and byte 7 (~26 °C) sensors precisely.
 3. Decode the 0x01 Start 2-byte payload (`00 28`) by varying target temp / mode.
-   The component currently sends the Air 2D 6-byte form for 5D — **untested / likely wrong**.
+   The component sends `00 <target °C>` as a hypothesis, only with `experimental_control: true`.
 4. **CMD `0x20` write path:** capture a panel→heater settings write (after changing a value
    in the PU-27 display) to verify byte order and flag encoding.
 5. **CMD `0x11` keepalive requirement:** confirmed mandatory for Air 2D; unknown for 5D.
    The component does NOT send `0x11` for the 5D — if the 5D also stalls in ignition,
    this is the first thing to add.
-6. **Does the 5D also poll CMD `0x02` (Air 2D settings)?** The `settings_new.txt` capture
+6. **Does the 5D also poll CMD `0x02` (Air 2D settings)?** The settings capture
    shows only CMD `0x20`; it's unclear whether the PU-27 additionally sends `0x02` to 5D.
 
 ## Sources

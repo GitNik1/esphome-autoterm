@@ -1,5 +1,9 @@
 #include "autoterm.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+
+#include <algorithm>
+#include <cstdio>
 
 namespace esphome {
 namespace autoterm {
@@ -28,15 +32,17 @@ uint16_t Autoterm::crc16_(const uint8_t *data, uint8_t len) {
 void Autoterm::setup() {
   ESP_LOGCONFIG(TAG, "Setting up Autoterm (%s)...",
                 this->model_ == MODEL_FLOW_5D ? "Flow 5D" : "Air 2D");
+  this->last_status_ms_ = millis();
+  this->settings_ms_ = millis() - AT_SETTINGS_FIRST_READ_MS;  // read as soon as the heater answers
 }
 
 void Autoterm::update() {
   // Air 2D requires a 0x11 panel-temperature frame every cycle as keepalive.
   // Without it the heater gets stuck in Ignition and never transitions to Heating.
   if (this->model_ == MODEL_AIR_2D) {
-    // The heater echoes this value in status P3, so it must NOT be fed from the
-    // heater's own status (feedback loop). Default 20 C, clamped because casting
-    // a negative float to uint8_t is undefined behaviour.
+    // This is the cabin temperature the heater regulates against, so it must not
+    // be fed from the heater's own intake sensor. Default 20 C, clamped because
+    // casting a negative float to uint8_t is undefined behaviour.
     float t = 20.0f;
     if (this->panel_temp_sensor_ != nullptr && this->panel_temp_sensor_->has_state() &&
         !std::isnan(this->panel_temp_sensor_->state))
@@ -51,21 +57,34 @@ void Autoterm::loop() {
     uint8_t c;
     this->read_byte(&c);
     this->rx_buf_.push_back(c);
-    if (this->rx_buf_.size() > 64)  // safety cap
+    if (this->rx_buf_.size() > AT_RX_BUFFER)  // safety cap
       this->rx_buf_.erase(this->rx_buf_.begin());
   }
   this->parse_buffer_();
+  this->check_stop_();
+  this->check_settings_();
+  this->check_fan_level_();
+  this->check_link_();
+}
+
+// Drop the first byte and everything up to the next preamble.
+void Autoterm::resync_() {
+  this->rx_buf_.erase(this->rx_buf_.begin(),
+                      std::find(this->rx_buf_.begin() + 1, this->rx_buf_.end(), AT_PREAMBLE));
 }
 
 void Autoterm::parse_buffer_() {
-  // Drop leading garbage until a preamble.
-  while (!this->rx_buf_.empty() && this->rx_buf_.front() != AT_PREAMBLE)
-    this->rx_buf_.erase(this->rx_buf_.begin());
+  if (!this->rx_buf_.empty() && this->rx_buf_.front() != AT_PREAMBLE)
+    this->resync_();
 
-  // Need at least header (5) + crc (2)
-  while (this->rx_buf_.size() >= 7) {
+  while (this->rx_buf_.size() >= AT_FRAME_OVERHEAD) {
     uint8_t len = this->rx_buf_[2];
-    uint8_t frame_len = 5 + len + 2;  // AA SRC LEN 00 CMD + payload + crc
+    if (len > AT_MAX_PAYLOAD) {
+      ESP_LOGW(TAG, "Implausible length %u, resyncing", len);
+      this->resync_();
+      continue;
+    }
+    uint8_t frame_len = len + AT_FRAME_OVERHEAD;  // <= AT_RX_BUFFER, cannot overflow
     if (this->rx_buf_.size() < frame_len)
       return;  // wait for more bytes
 
@@ -73,19 +92,18 @@ void Autoterm::parse_buffer_() {
     uint8_t crc_hi = this->rx_buf_[frame_len - 2];
     uint8_t crc_lo = this->rx_buf_[frame_len - 1];
     if (((calc >> 8) & 0xFF) == crc_hi && (calc & 0xFF) == crc_lo) {
-      this->handle_frame_(this->rx_buf_.data(), frame_len);
+      this->handle_frame_(this->rx_buf_.data());
       this->rx_buf_.erase(this->rx_buf_.begin(), this->rx_buf_.begin() + frame_len);
+      if (!this->rx_buf_.empty() && this->rx_buf_.front() != AT_PREAMBLE)
+        this->resync_();
     } else {
-      // Bad CRC: drop the preamble and resync.
       ESP_LOGW(TAG, "CRC mismatch (calc=%04X), resyncing", calc);
-      this->rx_buf_.erase(this->rx_buf_.begin());
-      while (!this->rx_buf_.empty() && this->rx_buf_.front() != AT_PREAMBLE)
-        this->rx_buf_.erase(this->rx_buf_.begin());
+      this->resync_();
     }
   }
 }
 
-void Autoterm::handle_frame_(const uint8_t *frame, uint8_t frame_len) {
+void Autoterm::handle_frame_(const uint8_t *frame) {
   uint8_t src = frame[1];
   uint8_t len = frame[2];
   uint8_t cmd = frame[4];
@@ -99,11 +117,25 @@ void Autoterm::handle_frame_(const uint8_t *frame, uint8_t frame_len) {
     case AT_CMD_STATUS:
       this->handle_status_(payload, len);
       break;
+    case AT_CMD_START:
+      // The reply repeats the settings the heater was started with.
+      if (this->settings_sync_ && len >= 6 && this->take_settings_(payload, true))
+        this->publish_settings_();
+      break;
     case AT_CMD_SETTINGS:
       this->handle_settings_2d_(payload, len);
       break;
     case AT_CMD_SETTINGS_5D:
       this->handle_settings_5d_(payload, len);
+      break;
+    case AT_CMD_VENTILATE:
+      if (this->model_ == MODEL_AIR_2D && len >= 3)
+        this->fan_level_ = payload[2];
+      break;
+    case AT_CMD_STOP:
+      if (this->stop_pending_)
+        ESP_LOGD(TAG, "Stop acknowledged");
+      this->stop_pending_ = false;
       break;
     default:
       ESP_LOGV(TAG, "Unhandled cmd 0x%02X (len %u)", cmd, len);
@@ -124,39 +156,43 @@ void Autoterm::handle_status_(const uint8_t *p, uint8_t len) {
 }
 
 // 2D (air) 19-byte payload. Indices per PROTOCOL.md section 5:
-//   P0 main state  P3 echo of our 0x11 panel temp  P4 reserved (0x7F)
-//   P6 voltage/10  P8 heat exchanger  P9 op state  P11/P12 fan  P14 pump/100
-// The 2D status frame carries NO intake or external air temperature.
+//   P0/P1 major/minor state  P3 intake air (int8)  P4 external sensor (0x7F = none)
+//   P5-6 voltage/10  P7-8 heat exchanger in Kelvin  P9 op state
+//   P11/P12 fan  P14 pump/100
 void Autoterm::handle_status_2d_(const uint8_t *p, uint8_t len) {
   if (len < 19) {
     ESP_LOGW(TAG, "2D status frame too short (%u)", len);
     return;
   }
-  uint8_t p0 = p[0];
-  float voltage = p[6] * 0.1f;
-  float core_temp = (float) p[8];
+  float voltage = ((p[5] << 8) | p[6]) * 0.1f;
+  float intake = (float) (int8_t) p[3];
+  float core_temp = (float) (((p[7] << 8) | p[8]) - 273);  // Kelvin -> C
   uint8_t fan_set = p[11];
   uint8_t fan_act = p[12];
   float fuel_hz = p[14] * 0.01f;
   uint8_t op_state = p[9];
+  AutotermPhase phase = op_state == AT_2D_OP_VENTILATION ? AutotermPhase::VENTILATION : decode_phase(p[0], p[1]);
+  bool running = phase == AutotermPhase::IGNITION || phase == AutotermPhase::HEATING;
 
+  this->status_received_(phase, p[2]);
   if (this->voltage_sensor_ != nullptr) this->voltage_sensor_->publish_state(voltage);
+  if (this->intake_temp_sensor_ != nullptr) this->intake_temp_sensor_->publish_state(intake);
   if (this->core_temp_sensor_ != nullptr) this->core_temp_sensor_->publish_state(core_temp);
   if (this->fan_setpoint_sensor_ != nullptr) this->fan_setpoint_sensor_->publish_state(fan_set);
   if (this->fan_actual_sensor_ != nullptr) this->fan_actual_sensor_->publish_state(fan_act);
   if (this->fuel_pump_sensor_ != nullptr) this->fuel_pump_sensor_->publish_state(fuel_hz);
-  if (this->run_state_text_ != nullptr) this->run_state_text_->publish_state(run_state_to_string_(p0));
-  if (this->running_binary_ != nullptr) this->running_binary_->publish_state(p0 == 0x01 || p0 == 0x02);
+  if (this->run_state_text_ != nullptr) this->run_state_text_->publish_state(phase_to_string_(phase));
+  if (this->running_binary_ != nullptr) this->running_binary_->publish_state(running);
 
-  ESP_LOGD(TAG, "[2D] mode=%u op=%u V=%.1f core=%.0f panel_echo=%u fan=%u/%u pump=%.2fHz",
-           p0, op_state, voltage, core_temp, p[3], fan_act, fan_set, fuel_hz);
+  ESP_LOGD(TAG, "[2D] state=%u.%u op=%u V=%.1f core=%.0f intake=%.0f fan=%u/%u pump=%.2fHz",
+           p[0], p[1], op_state, voltage, core_temp, intake, fan_act, fan_set, fuel_hz);
 
-  this->status_callback_.call(AutotermStatus{p0, op_state, NAN});
+  this->status_callback_.call(AutotermStatus{phase, NAN});
 }
 
 // Flow 5D (liquid) 18-byte payload. Byte map VERIFIED against real 2400-baud
 // captures (water = 27 C -> byte 4; 12.2 V -> bytes 5/6). See PROTOCOL_5D.md.
-//   p0   major state (0=standby, 2=ignition)   p2  error code
+//   p0/p1 major/minor state (0.1=standby, 2.1=preheat)   p2  error code
 //   p3   temperature ~28 C (2nd coolant?)       p4  COOLANT/water temp (verified)
 //   p5-6 supply voltage uint16 BE / 10          p7  temperature ~26 C (heat exch?)
 //   p12  glow-plug / ignition flag (0/0xFF)
@@ -167,24 +203,90 @@ void Autoterm::handle_status_5d_(const uint8_t *p, uint8_t len) {
     ESP_LOGW(TAG, "5D status frame too short (%u)", len);
     return;
   }
-  uint8_t p0 = p[0];
+  AutotermPhase phase = decode_phase(p[0], p[1]);
   float coolant = (float) (int8_t) p[4];                  // verified = water temp
   float voltage = ((p[5] << 8) | p[6]) * 0.1f;            // uint16 BE / 10
   float temp3 = (float) (int8_t) p[3];                    // ~28 C (tentative)
   float core_temp = (float) (int8_t) p[7];                // ~26 C, likely heat-exchanger
   bool glow = p[12] != 0x00;
 
+  this->status_received_(phase, p[2]);
   if (this->voltage_sensor_ != nullptr) this->voltage_sensor_->publish_state(voltage);
   if (this->coolant_temp_sensor_ != nullptr) this->coolant_temp_sensor_->publish_state(coolant);
   if (this->intake_temp_sensor_ != nullptr) this->intake_temp_sensor_->publish_state(temp3);
   if (this->core_temp_sensor_ != nullptr) this->core_temp_sensor_->publish_state(core_temp);
-  if (this->run_state_text_ != nullptr) this->run_state_text_->publish_state(run_state_to_string_(p0));
-  if (this->running_binary_ != nullptr) this->running_binary_->publish_state(p0 != 0x00);
+  if (this->run_state_text_ != nullptr) this->run_state_text_->publish_state(phase_to_string_(phase));
+  // Only standby and preheat are captured on the 5D, so report everything else as running.
+  if (this->running_binary_ != nullptr) this->running_binary_->publish_state(phase != AutotermPhase::STANDBY);
 
-  ESP_LOGD(TAG, "[5D] state=%u V=%.1f coolant=%.0f t3=%.0f core=%.0f glow=%u",
-           p0, voltage, coolant, temp3, core_temp, glow);
+  ESP_LOGD(TAG, "[5D] state=%u.%u V=%.1f coolant=%.0f t3=%.0f core=%.0f glow=%u",
+           p[0], p[1], voltage, coolant, temp3, core_temp, glow);
 
-  this->status_callback_.call(AutotermStatus{p0, 0, coolant});
+  this->status_callback_.call(AutotermStatus{phase, coolant});
+}
+
+// Common part of both status decoders: connection, error code, pending stop.
+void Autoterm::status_received_(AutotermPhase phase, uint8_t error) {
+  this->last_status_ms_ = millis();
+  this->phase_ = phase;
+  if (phase != AutotermPhase::VENTILATION)
+    this->fan_level_ = -1;
+  if (this->link_lost_) {
+    this->link_lost_ = false;
+    ESP_LOGI(TAG, "Heater answers again");
+  }
+  if (this->connected_binary_ != nullptr) this->connected_binary_->publish_state(true);
+
+  // Fallback if the acknowledge itself got lost: the stop was repeated and the
+  // heater is demonstrably no longer burning.
+  if (this->stop_pending_ && this->stop_attempts_ > 1 &&
+      (phase == AutotermPhase::STANDBY || phase == AutotermPhase::SHUTDOWN || phase == AutotermPhase::COOLDOWN))
+    this->stop_pending_ = false;
+
+  if (error == this->last_error_)
+    return;
+  this->last_error_ = error;
+  char text[48] = "OK";
+  if (error != 0) {
+    snprintf(text, sizeof(text), "%u: %s", error, error_to_string_(error));
+    ESP_LOGE(TAG, "Heater reports error %s", text);
+  }
+  if (this->error_text_ != nullptr) this->error_text_->publish_state(text);
+}
+
+// The heater no longer answers: do not leave the last values standing.
+void Autoterm::check_link_() {
+  if (this->link_lost_)
+    return;
+  const uint64_t timeout = std::max<uint64_t>(AT_LINK_TIMEOUT_MS, 5ULL * this->get_update_interval());
+  if (millis() - this->last_status_ms_ < timeout)
+    return;
+  this->link_lost_ = true;
+  this->last_error_ = -1;
+  this->phase_ = AutotermPhase::NO_CONNECTION;
+  this->fan_level_ = -1;
+  ESP_LOGW(TAG, "No answer from the heater, check wiring and baud rate");
+
+  for (sensor::Sensor *s : {this->voltage_sensor_, this->core_temp_sensor_, this->intake_temp_sensor_,
+                            this->coolant_temp_sensor_, this->fan_setpoint_sensor_, this->fan_actual_sensor_,
+                            this->fuel_pump_sensor_}) {
+    if (s != nullptr) s->publish_state(NAN);
+  }
+  if (this->run_state_text_ != nullptr)
+    this->run_state_text_->publish_state(phase_to_string_(AutotermPhase::NO_CONNECTION));
+  if (this->error_text_ != nullptr) this->error_text_->publish_state("Unknown");
+  if (this->running_binary_ != nullptr) this->running_binary_->invalidate_state();
+  if (this->connected_binary_ != nullptr) this->connected_binary_->publish_state(false);
+
+  // Drop unconfirmed changes and read the settings again when the heater is back.
+  if (this->dirty_ != 0) {
+    this->dirty_ = 0;
+    this->publish_settings_();
+  }
+  this->settings_step_ = SettingsStep::IDLE;
+  this->settings_known_ = false;
+
+  this->status_callback_.call(AutotermStatus{AutotermPhase::NO_CONNECTION, NAN});
 }
 
 bool Autoterm::require_model_(AutotermModel model, const char *what) {
@@ -195,20 +297,93 @@ bool Autoterm::require_model_(AutotermModel model, const char *what) {
   return false;
 }
 
-const char *Autoterm::run_state_to_string_(uint8_t p0) {
-  switch (p0) {
-    case 0x00:
+AutotermPhase Autoterm::decode_phase(uint8_t major, uint8_t minor) {
+  switch (major) {
+    case AT_STATE_STANDBY:
+      return AutotermPhase::STANDBY;
+    case AT_STATE_PURGE:
+      return AutotermPhase::IGNITION;
+    case AT_STATE_IGNITION:
+      return minor == AT_MINOR_RAMP_UP ? AutotermPhase::HEATING : AutotermPhase::IGNITION;
+    case AT_STATE_RUNNING:
+      if (minor == AT_MINOR_VENTILATION)
+        return AutotermPhase::VENTILATION;
+      if (minor == AT_MINOR_STOPPING)
+        return AutotermPhase::SHUTDOWN;
+      return AutotermPhase::HEATING;  // 3.0, and unknown minor states: assume the flame is on
+    case AT_STATE_COOLDOWN:
+      return AutotermPhase::COOLDOWN;
+    default:
+      return AutotermPhase::UNKNOWN;
+  }
+}
+
+const char *Autoterm::phase_to_string_(AutotermPhase phase) {
+  switch (phase) {
+    case AutotermPhase::STANDBY:
       return "Standby";
-    case 0x01:
+    case AutotermPhase::IGNITION:
       return "Ignition";
-    case 0x02:
+    case AutotermPhase::HEATING:
       return "Heating";
-    case 0x03:
-      return "Shutdown / Ventilation";
-    case 0x04:
+    case AutotermPhase::SHUTDOWN:
+      return "Shutdown";
+    case AutotermPhase::VENTILATION:
+      return "Ventilation";
+    case AutotermPhase::COOLDOWN:
       return "Cooldown";
+    case AutotermPhase::NO_CONNECTION:
+      return "No connection";
     default:
       return "Unknown";
+  }
+}
+
+// Error codes from the kalutep notes, see PROTOCOL.md. Not seen in our own captures.
+const char *Autoterm::error_to_string_(uint8_t code) {
+  switch (code) {
+    case 1:
+      return "Overheating";
+    case 2:
+      return "Too hot at shutdown";
+    case 5:
+      return "Flame sensor";
+    case 6:
+      return "Temperature sensor";
+    case 9:
+      return "Glow plug";
+    case 10:
+      return "Fan motor";
+    case 11:
+      return "Intake air sensor";
+    case 12:
+      return "Supply voltage too high";
+    case 13:
+      return "Ignition failed";
+    case 14:
+      return "Water pump";
+    case 15:
+      return "Supply voltage too low";
+    case 16:
+      return "Ventilation time exceeded";
+    case 17:
+      return "Fuel pump";
+    case 20:
+      return "No communication with the panel";
+    case 29:
+      return "Flame went out";
+    case 30:
+      return "Flame detected before start";
+    case 31:
+      return "Outlet overheating";
+    case 33:
+      return "Locked after repeated overheating";
+    case 37:
+      return "Locked after repeated failures";
+    case 78:
+      return "Flame went out, restart failed";
+    default:
+      return "Unknown error";
   }
 }
 
@@ -229,12 +404,16 @@ void Autoterm::send_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len) {
   f.push_back((crc >> 8) & 0xFF);  // HI first
   f.push_back(crc & 0xFF);         // LO second
   this->write_array(f);
+  this->last_tx_ms_ = millis();
   ESP_LOGV(TAG, "TX cmd 0x%02X (len %u)", cmd, len);
 }
 
 void Autoterm::request_status() { this->send_frame_(AT_CMD_STATUS, nullptr, 0); }
 
-void Autoterm::request_settings_air2d() { this->send_frame_(AT_CMD_SETTINGS, nullptr, 0); }
+void Autoterm::request_settings_air2d() {
+  this->fan_level_read_ = false;
+  this->send_frame_(AT_CMD_SETTINGS, nullptr, 0);
+}
 
 void Autoterm::request_settings_5d() { this->send_frame_(AT_CMD_SETTINGS_5D, nullptr, 0); }
 
@@ -243,23 +422,186 @@ void Autoterm::handle_settings_2d_(const uint8_t *p, uint8_t len) {
     ESP_LOGW(TAG, "[2D] settings response too short (%u)", len);
     return;
   }
-  // payload: FF FF mode temp ventilation power
-  uint8_t mode = p[2];
-  uint8_t temp = p[3];
-  uint8_t vent = p[4];
-  uint8_t power = p[5];
-
-  if (this->air2d_mode_sel_ != nullptr) {
-    const char *s = "By power";
-    if (mode == MODE_BY_HEATER_TEMP) s = "By T heater";
-    else if (mode == MODE_BY_PANEL_TEMP) s = "By T panel";
-    else if (mode == MODE_BY_AIR_TEMP) s = "By T air";
-    this->air2d_mode_sel_->publish_state(s);
+  if (this->phase_ == AutotermPhase::VENTILATION)
+    this->fan_level_ = p[5];
+  if (this->fan_level_read_) {
+    this->fan_level_read_ = false;
+    return;
   }
-  if (this->air2d_temp_number_ != nullptr)  this->air2d_temp_number_->publish_state(temp);
-  if (this->air2d_power_number_ != nullptr) this->air2d_power_number_->publish_state(power);
-  if (this->air2d_vent_switch_ != nullptr)  this->air2d_vent_switch_->publish_state(vent != 0);
-  ESP_LOGD(TAG, "[2D] settings: mode=0x%02X temp=%u power=%u vent=%u", mode, temp, power, vent);
+  if (this->settings_step_ == SettingsStep::WRITTEN)
+    return;  // only the echo of our own write, the read that follows counts
+
+  // payload: FF FF mode temp ventilation power. The power byte is not always the setting:
+  // while ventilating it is the fan level, and while heating to a temperature it is the
+  // power the heater has chosen itself.
+  const bool power_valid = this->phase_ == AutotermPhase::STANDBY ||
+                           (p[2] == MODE_POWER_LEVEL && this->phase_ != AutotermPhase::VENTILATION);
+  if (!this->take_settings_(p, power_valid))
+    return;
+  if (this->settings_step_ == SettingsStep::VERIFYING)
+    this->finish_settings_write_(true, power_valid);
+  this->publish_settings_();
+  ESP_LOGD(TAG, "[2D] settings: mode=0x%02X temp=%u power=%u vent=%u", p[2], p[3], p[5], p[4]);
+}
+
+bool Autoterm::take_settings_(const uint8_t *p, bool power_valid) {
+  if (p[2] < MODE_BY_HEATER_TEMP || p[2] > MODE_POWER_LEVEL) {
+    ESP_LOGW(TAG, "[2D] settings with unknown mode 0x%02X ignored", p[2]);
+    return false;
+  }
+  this->known_[SETTING_MODE] = p[2];
+  this->known_[SETTING_TEMPERATURE] = p[3];
+  this->known_[SETTING_VENTILATION] = p[4] != 0;
+  // After a reboot while heating, the current power is the best value available.
+  if (power_valid || (!this->settings_known_ && this->phase_ != AutotermPhase::VENTILATION)) {
+    this->known_[SETTING_POWER] = p[5];
+    this->settings_known_ = true;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Air 2D settings entities: read regularly, write changes, confirm with a read
+// ---------------------------------------------------------------------------
+bool Autoterm::tx_gap_() const {
+  return millis() - this->last_tx_ms_ >= std::min(AT_TX_GAP_MS, this->get_update_interval() / 2);
+}
+
+void Autoterm::check_settings_() {
+  if (!this->settings_sync_ || this->phase_ == AutotermPhase::NO_CONNECTION || !this->tx_gap_())
+    return;
+  const uint32_t now = millis();
+
+  switch (this->settings_step_) {
+    case SettingsStep::WRITTEN:
+      this->settings_step_ = SettingsStep::VERIFYING;
+      break;  // read back
+
+    case SettingsStep::VERIFYING:
+      if (now - this->settings_ms_ >= AT_SETTINGS_REPLY_MS) {
+        this->finish_settings_write_(false, false);
+        this->publish_settings_();
+      }
+      return;
+
+    default:
+      // While ventilating the power byte is the fan level, so changes wait until it ends.
+      if (this->dirty_ != 0 && this->phase_ != AutotermPhase::VENTILATION) {
+        this->sent_ = this->effective_settings_();
+        this->sent_mask_ = this->dirty_;
+        this->settings_attempts_++;
+        this->settings_step_ = SettingsStep::WRITTEN;
+        this->write_settings_(AT_CMD_SETTINGS, this->sent_);
+        return;
+      }
+      if (now - this->settings_ms_ < (this->settings_known_ ? AT_SETTINGS_INTERVAL_MS : AT_SETTINGS_FIRST_READ_MS))
+        return;
+      break;  // regular read
+  }
+  this->settings_ms_ = now;
+  this->request_settings_air2d();
+}
+
+// Ventilation that was not started by us, e.g. before a reboot. With the settings entities
+// the regular read delivers the level.
+void Autoterm::check_fan_level_() {
+  if (!this->fan_level_sync_ || this->settings_sync_ || this->phase_ != AutotermPhase::VENTILATION ||
+      this->fan_level_ >= 0 || !this->tx_gap_() || millis() - this->settings_ms_ < AT_SETTINGS_FIRST_READ_MS)
+    return;
+  this->settings_ms_ = millis();
+  this->request_settings_air2d();
+  this->fan_level_read_ = true;
+}
+
+// Compare what the heater reports with what was written. Anything else than the written
+// value is sent again a few times, then the value of the heater wins.
+void Autoterm::finish_settings_write_(bool replied, bool power_valid) {
+  this->settings_step_ = SettingsStep::IDLE;
+  uint8_t failed = 0;
+  for (uint8_t i = 0; i < SETTING_COUNT; i++) {
+    const uint8_t bit = 1 << i;
+    if (!(this->sent_mask_ & bit) || this->wanted_[i] != this->sent_[i])
+      continue;  // not written, or changed again in the meantime
+    if (replied && i == SETTING_POWER && !power_valid)
+      this->known_[i] = this->sent_[i];  // cannot be read right now
+    if (replied && this->known_[i] == this->sent_[i]) {
+      this->dirty_ &= ~bit;
+    } else {
+      failed |= bit;
+    }
+  }
+  if (failed != 0 && this->settings_attempts_ >= AT_SETTINGS_ATTEMPTS) {
+    ESP_LOGW(TAG, "The heater did not accept the settings, showing its own values again");
+    this->dirty_ &= ~failed;
+  }
+}
+
+AutotermSettings Autoterm::effective_settings_() const {
+  AutotermSettings s = this->known_;
+  for (uint8_t i = 0; i < SETTING_COUNT; i++) {
+    if (this->dirty_ & (1 << i))
+      s[i] = this->wanted_[i];
+  }
+  return s;
+}
+
+void Autoterm::publish_settings_() {
+  static const char *const MODE_NAMES[] = {"By T heater", "By T panel", "By T air", "By power"};
+  const AutotermSettings s = this->effective_settings_();
+  // With the regular read only changes are published, otherwise every reply.
+  auto changed = [&](AutotermSetting i) {
+    if (this->settings_sync_ && this->published_[i] == s[i])
+      return false;
+    this->published_[i] = s[i];
+    return true;
+  };
+  const uint8_t mode = s[SETTING_MODE];
+  if (this->air2d_mode_sel_ != nullptr && mode >= MODE_BY_HEATER_TEMP && mode <= MODE_POWER_LEVEL &&
+      changed(SETTING_MODE))
+    this->air2d_mode_sel_->publish_state(MODE_NAMES[mode - 1]);
+  if (this->air2d_temp_number_ != nullptr && changed(SETTING_TEMPERATURE))
+    this->air2d_temp_number_->publish_state(s[SETTING_TEMPERATURE]);
+  if (this->air2d_vent_switch_ != nullptr && changed(SETTING_VENTILATION))
+    this->air2d_vent_switch_->publish_state(s[SETTING_VENTILATION] != 0);
+  if (this->air2d_power_number_ != nullptr && this->settings_known_ && changed(SETTING_POWER))
+    this->air2d_power_number_->publish_state(s[SETTING_POWER]);
+}
+
+void Autoterm::change_setting(AutotermSetting setting, uint8_t value) {
+  // The heater only takes all four values together, so none of them may be a guess.
+  if (!this->settings_known_) {
+    ESP_LOGW(TAG, "Setting ignored: the settings of the heater have not been read yet");
+    return;
+  }
+  this->wanted_[setting] = value;
+  this->dirty_ |= 1 << setting;
+  this->settings_attempts_ = 0;
+  this->publish_settings_();
+}
+
+void Autoterm::start_with_settings() {
+  if (!this->require_model_(MODEL_AIR_2D, "start_with_settings"))
+    return;
+  if (!this->settings_known_) {
+    ESP_LOGW(TAG, "Start ignored: the settings of the heater have not been read yet");
+    return;
+  }
+  const AutotermSettings s = this->effective_settings_();
+  this->start_heater(s[SETTING_MODE], s[SETTING_TEMPERATURE], s[SETTING_POWER], s[SETTING_VENTILATION]);
+}
+
+// Work time FF FF like the original panel.
+void Autoterm::write_settings_(uint8_t cmd, const AutotermSettings &s) {
+  uint8_t payload[6] = {0xFF, 0xFF, s[SETTING_MODE], s[SETTING_TEMPERATURE], s[SETTING_VENTILATION], s[SETTING_POWER]};
+  this->send_frame_(cmd, payload, sizeof(payload));
+}
+
+// A start or a complete set of settings replaces changes that are still waiting.
+void Autoterm::note_settings_sent_(const AutotermSettings &s) {
+  this->known_ = s;
+  this->dirty_ = 0;
+  this->settings_step_ = SettingsStep::IDLE;
+  this->settings_ms_ = millis();
 }
 
 void Autoterm::handle_settings_5d_(const uint8_t *p, uint8_t len) {
@@ -279,9 +621,27 @@ void Autoterm::handle_settings_5d_(const uint8_t *p, uint8_t len) {
   ESP_LOGD(TAG, "[5D] settings: twait_p=%u warmup=%u twait_wu=%u pump_wait=%u", p[0], p[1], p[2], p[3]);
 }
 
-void Autoterm::stop_heater() { this->send_frame_(AT_CMD_STOP, nullptr, 0); }
+void Autoterm::stop_heater() {
+  this->stop_pending_ = true;
+  this->stop_attempts_ = 0;
+  this->send_stop_();
+}
 
-void Autoterm::start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power) {
+void Autoterm::send_stop_() {
+  this->stop_attempts_++;
+  this->last_stop_ms_ = millis();
+  this->send_frame_(AT_CMD_STOP, nullptr, 0);
+}
+
+void Autoterm::check_stop_() {
+  if (!this->stop_pending_ || millis() - this->last_stop_ms_ < AT_STOP_RETRY_MS)
+    return;
+  this->send_stop_();
+  if (this->stop_attempts_ % 10 == 0)
+    ESP_LOGW(TAG, "Stop not acknowledged after %u attempts, still trying", (unsigned) this->stop_attempts_);
+}
+
+void Autoterm::start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power, uint8_t ventilation) {
   if (this->model_ == MODEL_FLOW_5D) {
     // Only one capture exists: panel "AA 03 02 00 01 00 28" (0x28 = 40).
     // Hypothesis: {00, target C}. Unverified, therefore opt-in only.
@@ -289,27 +649,40 @@ void Autoterm::start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power) 
       ESP_LOGW(TAG, "[5D] start ignored: control path undecoded, set experimental_control: true");
       return;
     }
+    this->stop_pending_ = false;  // superseded by the new command
     uint8_t payload[2] = {0x00, temperature_c};
     this->send_frame_(AT_CMD_START, payload, sizeof(payload));
     ESP_LOGW(TAG, "[5D] EXPERIMENTAL start sent: 00 %02X (%u C)", temperature_c, temperature_c);
     return;
   }
-  uint8_t payload[6] = {0xFF, 0xFF, mode, temperature_c, 0x00, power};
-  this->send_frame_(AT_CMD_START, payload, sizeof(payload));
+  this->stop_pending_ = false;  // superseded by the new command
+  const AutotermSettings s{{mode, temperature_c, ventilation, power}};
+  this->write_settings_(AT_CMD_START, s);
+  this->note_settings_sent_(s);
+  if (this->phase_ != AutotermPhase::NO_CONNECTION)
+    this->phase_ = AutotermPhase::IGNITION;  // the status follows later
 }
 
 void Autoterm::set_target_temperature(uint8_t temperature_c) {
   if (!this->require_model_(MODEL_AIR_2D, "set_target_temperature"))
     return;
-  uint8_t payload[6] = {0xFF, 0xFF, MODE_BY_PANEL_TEMP, temperature_c, 0x00, 0x05};
-  this->send_frame_(AT_CMD_SETTINGS, payload, sizeof(payload));
+  this->send_settings_air2d(MODE_BY_PANEL_TEMP, temperature_c, 5);
 }
 
-void Autoterm::ventilate(uint8_t level) {
+bool Autoterm::ventilate(uint8_t level) {
   if (!this->require_model_(MODEL_AIR_2D, "ventilate"))
-    return;
+    return false;
+  if (this->phase_ != AutotermPhase::STANDBY && this->phase_ != AutotermPhase::VENTILATION) {
+    ESP_LOGW(TAG, "Ventilation ignored: only possible from standby (now: %s)", phase_to_string_(this->phase_));
+    return false;
+  }
+  this->stop_pending_ = false;  // superseded by the new command
   uint8_t payload[4] = {0xFF, 0xFF, level, 0x0F};
   this->send_frame_(AT_CMD_VENTILATE, payload, sizeof(payload));
+  // From now on the power byte of the settings is the fan level, the status follows later.
+  this->phase_ = AutotermPhase::VENTILATION;
+  this->fan_level_ = level;
+  return true;
 }
 
 void Autoterm::report_panel_temperature(uint8_t temperature_c) {
@@ -322,8 +695,9 @@ void Autoterm::report_panel_temperature(uint8_t temperature_c) {
 void Autoterm::send_settings_air2d(uint8_t mode, uint8_t temperature_c, uint8_t power, uint8_t ventilation) {
   if (!this->require_model_(MODEL_AIR_2D, "send_settings_air2d"))
     return;
-  uint8_t payload[6] = {0xFF, 0xFF, mode, temperature_c, ventilation, power};
-  this->send_frame_(AT_CMD_SETTINGS, payload, sizeof(payload));
+  const AutotermSettings s{{mode, temperature_c, ventilation, power}};
+  this->write_settings_(AT_CMD_SETTINGS, s);
+  this->note_settings_sent_(s);
   ESP_LOGD(TAG, "[2D] settings: mode=0x%02X temp=%u power=%u vent=%u", mode, temperature_c, power, ventilation);
 }
 
@@ -357,6 +731,14 @@ void Autoterm::dump_config() {
   LOG_BINARY_SENSOR("  ", "Water pump", this->water_pump_binary_);
   LOG_TEXT_SENSOR("  ", "Run state", this->run_state_text_);
   LOG_BINARY_SENSOR("  ", "Running", this->running_binary_);
+  LOG_BINARY_SENSOR("  ", "Connected", this->connected_binary_);
+  LOG_TEXT_SENSOR("  ", "Error", this->error_text_);
+  if (this->settings_sync_) {
+    LOG_SELECT("  ", "Mode", this->air2d_mode_sel_);
+    LOG_NUMBER("  ", "Target temperature", this->air2d_temp_number_);
+    LOG_NUMBER("  ", "Power", this->air2d_power_number_);
+    LOG_SWITCH("  ", "Stop at target", this->air2d_vent_switch_);
+  }
 }
 
 }  // namespace autoterm
