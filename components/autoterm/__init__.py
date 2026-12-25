@@ -152,11 +152,18 @@ def _final_validate(config):
             "panel_temperature is only used by air_2d (0x11 keepalive)",
             path=[CONF_PANEL_TEMPERATURE],
         )
-    if model == "air_2d" and config[CONF_EXPERIMENTAL_CONTROL]:
-        raise cv.Invalid(
-            "experimental_control only applies to flow_5d",
-            path=[CONF_EXPERIMENTAL_CONTROL],
-        )
+    if model == "air_2d":
+        if config[CONF_EXPERIMENTAL_CONTROL]:
+            raise cv.Invalid(
+                "experimental_control only applies to flow_5d",
+                path=[CONF_EXPERIMENTAL_CONTROL],
+            )
+        for key in (CONF_COOLANT_TEMPERATURE, CONF_WATER_PUMP):
+            if key in config:
+                raise cv.Invalid(
+                    f"{key} is only available on flow_5d, an air heater has no coolant",
+                    path=[key],
+                )
     return uart.final_validate_device_schema(
         "autoterm",
         baud_rate=MODEL_BAUD_RATES[config[CONF_MODEL]],

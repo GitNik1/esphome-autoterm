@@ -61,6 +61,7 @@ void Autoterm::loop() {
       this->rx_buf_.erase(this->rx_buf_.begin());
   }
   this->parse_buffer_();
+  this->send_next_();
   this->check_stop_();
   this->check_settings_();
   this->check_fan_level_();
@@ -187,7 +188,7 @@ void Autoterm::handle_status_2d_(const uint8_t *p, uint8_t len) {
   ESP_LOGD(TAG, "[2D] state=%u.%u op=%u V=%.1f core=%.0f intake=%.0f fan=%u/%u pump=%.2fHz",
            p[0], p[1], op_state, voltage, core_temp, intake, fan_act, fan_set, fuel_hz);
 
-  this->status_callback_.call(AutotermStatus{phase, NAN});
+  this->status_callback_.call(AutotermStatus{phase, NAN, intake});
 }
 
 // Flow 5D (liquid) 18-byte payload. Byte map VERIFIED against real 2400-baud
@@ -222,15 +223,18 @@ void Autoterm::handle_status_5d_(const uint8_t *p, uint8_t len) {
   ESP_LOGD(TAG, "[5D] state=%u.%u V=%.1f coolant=%.0f t3=%.0f core=%.0f glow=%u",
            p[0], p[1], voltage, coolant, temp3, core_temp, glow);
 
-  this->status_callback_.call(AutotermStatus{phase, coolant});
+  this->status_callback_.call(AutotermStatus{phase, coolant, NAN});
 }
 
 // Common part of both status decoders: connection, error code, pending stop.
 void Autoterm::status_received_(AutotermPhase phase, uint8_t error) {
   this->last_status_ms_ = millis();
-  this->phase_ = phase;
-  if (phase != AutotermPhase::VENTILATION)
-    this->fan_level_ = -1;
+  // While a start or ventilation is still waiting to be sent, this status is older than it.
+  if (!this->start_waiting_()) {
+    this->phase_ = phase;
+    if (phase != AutotermPhase::VENTILATION)
+      this->fan_level_ = -1;
+  }
   if (this->link_lost_) {
     this->link_lost_ = false;
     ESP_LOGI(TAG, "Heater answers again");
@@ -286,7 +290,7 @@ void Autoterm::check_link_() {
   this->settings_step_ = SettingsStep::IDLE;
   this->settings_known_ = false;
 
-  this->status_callback_.call(AutotermStatus{AutotermPhase::NO_CONNECTION, NAN});
+  this->status_callback_.call(AutotermStatus{AutotermPhase::NO_CONNECTION, NAN, NAN});
 }
 
 bool Autoterm::require_model_(AutotermModel model, const char *what) {
@@ -403,9 +407,44 @@ void Autoterm::send_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len) {
   uint16_t crc = crc16_(f.data(), f.size());
   f.push_back((crc >> 8) & 0xFF);  // HI first
   f.push_back(crc & 0xFF);         // LO second
+
+  // Commands keep their order and go before the polls that are still waiting. A waiting poll
+  // is replaced by the new one, so that the queue cannot grow.
+  const auto is_poll = [](const std::vector<uint8_t> &frame) {
+    return frame[4] == AT_CMD_STATUS || frame[4] == AT_CMD_PANEL_TEMP;
+  };
+  auto &queue = this->tx_queue_;
+  if (is_poll(f)) {
+    queue.erase(std::remove_if(queue.begin(), queue.end(),
+                               [cmd](const std::vector<uint8_t> &frame) { return frame[4] == cmd; }),
+                queue.end());
+    queue.push_back(f);
+  } else {
+    queue.insert(std::find_if(queue.begin(), queue.end(), is_poll), f);
+  }
+  this->send_next_();
+}
+
+// Send the next waiting frame once the previous one is far enough away.
+void Autoterm::send_next_() {
+  if (this->tx_queue_.empty() || !this->tx_gap_())
+    return;
+  const std::vector<uint8_t> f = this->tx_queue_.front();
+  this->tx_queue_.erase(this->tx_queue_.begin());
   this->write_array(f);
   this->last_tx_ms_ = millis();
-  ESP_LOGV(TAG, "TX cmd 0x%02X (len %u)", cmd, len);
+  ESP_LOGV(TAG, "TX cmd 0x%02X (len %u)", f[4], f[2]);
+}
+
+bool Autoterm::start_waiting_() const {
+  return std::any_of(this->tx_queue_.begin(), this->tx_queue_.end(), [](const std::vector<uint8_t> &f) {
+    return f[4] == AT_CMD_START || f[4] == AT_CMD_VENTILATE;
+  });
+}
+
+// A third of the interval leaves room for both polls of a cycle and one more frame.
+bool Autoterm::tx_gap_() const {
+  return millis() - this->last_tx_ms_ >= std::min(AT_TX_GAP_MS, this->get_update_interval() / 3);
 }
 
 void Autoterm::request_status() { this->send_frame_(AT_CMD_STATUS, nullptr, 0); }
@@ -463,10 +502,6 @@ bool Autoterm::take_settings_(const uint8_t *p, bool power_valid) {
 // ---------------------------------------------------------------------------
 // Air 2D settings entities: read regularly, write changes, confirm with a read
 // ---------------------------------------------------------------------------
-bool Autoterm::tx_gap_() const {
-  return millis() - this->last_tx_ms_ >= std::min(AT_TX_GAP_MS, this->get_update_interval() / 2);
-}
-
 void Autoterm::check_settings_() {
   if (!this->settings_sync_ || this->phase_ == AutotermPhase::NO_CONNECTION || !this->tx_gap_())
     return;
