@@ -1,0 +1,122 @@
+# CI build: both heater models and all platforms on one ESP32 (Arduino).
+esphome:
+  name: autoterm-test-ard
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [autoterm]
+
+uart:
+  - id: uart_2d
+    tx_pin: GPIO17
+    rx_pin: GPIO16
+    baud_rate: 9600
+  - id: uart_5d
+    tx_pin: GPIO25
+    rx_pin: GPIO26
+    baud_rate: 2400
+
+sensor:
+  - platform: template
+    id: cabin_temp
+    lambda: return 21.0;
+
+autoterm:
+  - id: heater_2d
+    uart_id: uart_2d
+    voltage:
+      name: "2D Voltage"
+    core_temperature:
+      name: "2D Core Temperature"
+    intake_temperature:
+      name: "2D Intake Temperature"
+    panel_temperature: cabin_temp
+    fan_setpoint:
+      name: "2D Fan Setpoint"
+    fan_actual:
+      name: "2D Fan Actual"
+    fuel_pump:
+      name: "2D Fuel Pump"
+    run_state:
+      name: "2D State"
+    running:
+      name: "2D Running"
+    connected:
+      name: "2D Connected"
+    error:
+      name: "2D Error"
+  - id: heater_5d
+    uart_id: uart_5d
+    model: flow_5d
+    experimental_control: true
+    coolant_temperature:
+      name: "5D Coolant Temperature"
+    intake_temperature:
+      name: "5D Temperature 3"
+    voltage:
+      name: "5D Voltage"
+    core_temperature:
+      name: "5D Core Temperature"
+    run_state:
+      name: "5D State"
+    running:
+      name: "5D Running"
+    connected:
+      name: "5D Connected"
+    error:
+      name: "5D Error"
+
+climate:
+  - platform: autoterm
+    autoterm_id: heater_2d
+    name: "Air Heater"
+    power: 5
+  - platform: autoterm
+    autoterm_id: heater_5d
+    name: "Water Heater"
+
+select:
+  - platform: autoterm
+    autoterm_id: heater_2d
+    mode:
+      name: "2D Mode"
+
+number:
+  - platform: autoterm
+    autoterm_id: heater_2d
+    target_temperature:
+      name: "2D Target Temperature"
+    power:
+      name: "2D Power"
+
+switch:
+  - platform: autoterm
+    autoterm_id: heater_2d
+    stop_at_target:
+      name: "2D Stop at Target"
+
+button:
+  - platform: autoterm
+    autoterm_id: heater_2d
+    start:
+      name: "2D Start"
+    stop:
+      name: "2D Stop"
+  - platform: autoterm
+    autoterm_id: heater_5d
+    stop:
+      name: "5D Stop"
+
+fan:
+  - platform: autoterm
+    autoterm_id: heater_2d
+    name: "2D Ventilation"

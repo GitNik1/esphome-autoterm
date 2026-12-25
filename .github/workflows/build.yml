@@ -1,0 +1,65 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # weekly against the latest ESPHome release
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    # Parser, status decoding, commands and all platforms without ESPHome, on the build host
+    name: Host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Component code
+        run: |
+          C=components/autoterm
+          g++ -std=gnu++20 -Wall -Wextra -Werror -fsanitize=address,undefined -I test/host/stubs \
+            test/host/test_component.cpp $C/*.cpp $C/*/*.cpp -o test_component
+          ./test_component
+
+      - name: Protocol logic against captured frames
+        run: pwsh -File test/test_logic.ps1
+
+  compile:
+    name: ${{ matrix.config }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - test/test-esp32.yaml          # both models, all platforms, ESP-IDF
+          - test/test-esp32-arduino.yaml  # the same with Arduino
+          - example-local.yaml            # example.yaml with the checked out component
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ matrix.config }}
+
+      - name: Install ESPHome
+        run: pip install esphome
+
+      - name: Use the checked out component in the example
+        run: |
+          sed 's|source: github://GitNik1/esphome-autoterm@main|source: components|' example.yaml > example-local.yaml
+          grep -q 'source: components' example-local.yaml
+          cp secrets.yaml.example secrets.yaml
+
+      - name: Validate config
+        run: esphome config ${{ matrix.config }}
+
+      - name: Compile
+        run: esphome compile ${{ matrix.config }}

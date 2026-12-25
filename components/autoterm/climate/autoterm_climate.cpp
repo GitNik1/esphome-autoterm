@@ -103,10 +103,14 @@ void AutotermClimate::control(const climate::ClimateCall &call) {
     new_mode = old_mode;
   }
 
+  // An explicit OFF always sends the stop, even if we already show OFF: the
+  // heater may be burning without us knowing (e.g. right after a reboot).
+  const bool explicit_off = call.get_mode().has_value() && *call.get_mode() == climate::CLIMATE_MODE_OFF;
+
   const bool is2d = this->is_2d_();
   switch (new_mode) {
     case climate::CLIMATE_MODE_OFF:
-      if (old_mode != climate::CLIMATE_MODE_OFF)
+      if (explicit_off)
         this->parent_->stop_heater();
       break;
 
@@ -124,8 +128,12 @@ void AutotermClimate::control(const climate::ClimateCall &call) {
       break;
 
     case climate::CLIMATE_MODE_FAN_ONLY:
-      if (old_mode != climate::CLIMATE_MODE_FAN_ONLY || this->fan_mode != old_fan)
-        this->parent_->ventilate(this->fan_level_());
+      if ((old_mode != climate::CLIMATE_MODE_FAN_ONLY || this->fan_mode != old_fan) &&
+          !this->parent_->ventilate(this->fan_level_())) {
+        // refused, only possible from standby
+        new_mode = old_mode;
+        this->fan_mode = old_fan;
+      }
       break;
 
     default:
@@ -134,7 +142,7 @@ void AutotermClimate::control(const climate::ClimateCall &call) {
       break;
   }
 
-  if (new_mode != old_mode) {
+  if (new_mode != old_mode || explicit_off) {
     this->last_command_ms_ = millis();
     this->commanded_ = true;
   }
@@ -146,10 +154,21 @@ void AutotermClimate::on_status_(const AutotermStatus &st) {
   const bool is2d = this->is_2d_();
   bool changed = false;
 
-  const bool ventilating = is2d && st.op_state == AT_2D_OP_VENTILATION;
-  const bool burning = st.run_state == RUN_STATE_IGNITION || st.run_state == RUN_STATE_HEATING ||
-                       (!is2d && st.run_state != RUN_STATE_STANDBY);
-  const bool standby = st.run_state == RUN_STATE_STANDBY;
+  // Connection lost: keep mode and action (the flame may still be on), only the
+  // coolant temperature of the 5D is dropped.
+  if (st.phase == AutotermPhase::NO_CONNECTION) {
+    if (!is2d) {
+      this->current_temperature = NAN;
+      this->publish_state();
+    }
+    return;
+  }
+
+  const bool standby = st.phase == AutotermPhase::STANDBY;
+  const bool ventilating = is2d && st.phase == AutotermPhase::VENTILATION;
+  // 5D: only standby and preheat are captured, so everything else counts as burning.
+  const bool burning =
+      st.phase == AutotermPhase::IGNITION || st.phase == AutotermPhase::HEATING || (!is2d && !standby);
 
   // --- action ---
   climate::ClimateAction action;
@@ -177,9 +196,20 @@ void AutotermClimate::on_status_(const AutotermStatus &st) {
     else if (standby)
       m = climate::CLIMATE_MODE_OFF;
     if (m != this->mode) {
-      ESP_LOGD(TAG, "Mode follows heater state %u/%u", st.run_state, st.op_state);
+      ESP_LOGD(TAG, "Mode follows heater phase %u", (unsigned) st.phase);
       this->mode = m;
       changed = true;
+    }
+    // Level set somewhere else (fan entity, lambda): show the nearest fan mode.
+    const int level = this->parent_->get_fan_level();
+    if (ventilating && level > 0) {
+      const climate::ClimateFanMode fan = level <= 4   ? climate::CLIMATE_FAN_LOW
+                                          : level <= 7 ? climate::CLIMATE_FAN_MEDIUM
+                                                       : climate::CLIMATE_FAN_HIGH;
+      if (this->fan_mode != fan) {
+        this->fan_mode = fan;
+        changed = true;
+      }
     }
   }
 

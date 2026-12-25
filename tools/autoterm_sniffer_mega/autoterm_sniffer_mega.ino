@@ -10,8 +10,8 @@
  * The Mega has 4 hardware UARTs, so we tap both at once and label direction.
  *
  *   USB Serial  (pins 0/1)  -> PC, 115200, capture output
- *   Serial1 RX  = pin 17    <- HEATER TX line   (heater -> panel)
- *   Serial2 RX  = pin 19    <- PANEL  TX line   (panel  -> heater)
+ *   Serial2 RX  = pin 17    <- HEATER TX line   (heater -> panel)
+ *   Serial1 RX  = pin 19    <- PANEL  TX line   (panel  -> heater)
  *   Heater GND ------------- Mega GND
  *
  * (Do NOT connect anything to the Mega TX pins 18/16 - we only listen.)
@@ -70,7 +70,11 @@ bool frameValid(const uint8_t *f, uint8_t n, bool &crcOk) {
 }
 
 // --------------------------- per-stream buffer ---------------------------
-Streambus sHeater = {&Serial2, (SINGLE_LINE ? "BUS" : "HEATER"), {}, 0, 0};
+#if SINGLE_LINE
+Streambus sHeater = {&Serial1, "BUS", {}, 0, 0};      // the one shared wire, pin 19
+#else
+Streambus sHeater = {&Serial2, "HEATER", {}, 0, 0};
+#endif
 Streambus sPanel  = {&Serial1, "PANEL", {}, 0, 0};
 
 // Explicit prototypes for the struct-taking functions, so the IDE does not
