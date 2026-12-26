@@ -56,7 +56,7 @@ panel, because both would drive the same line.
 
 ```yaml
 external_components:
-  - source: github://GitNik1/esphome-autoterm@main
+  - source: github://GitNik1/esphome-autoterm@v1.0.0
     components: [autoterm]
 ```
 
@@ -197,6 +197,9 @@ and the climate shows:
 |---|---|---|
 | `panel` | `panel_temperature` of the hub, which must be set. Without it the heater always gets 20 °C and cannot regulate. | By T panel |
 | `heater` | The heater's own sensor in the intake air, no extra sensor needed. Only useful if the heater draws its air from the room. After heating, the warm heater can raise its own reading for a while. | By T heater |
+
+`heater` has been tested on an Air 2D for starting, heating and stopping, but not yet until the
+target was reached. Heating with `panel` has not been tested with this component yet.
 
 On the Flow 5D the climate shows the coolant temperature and heating action;
 it offers HEAT (target 20–90 °C) only with `experimental_control: true`. The
