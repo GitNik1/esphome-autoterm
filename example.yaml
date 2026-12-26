@@ -19,7 +19,7 @@ wifi:
 
 # 1) Load the external component from GitHub.
 external_components:
-  - source: github://GitNik1/esphome-autoterm@main
+  - source: github://GitNik1/esphome-autoterm@v1.0.0
     components: [autoterm]
 
 # 2) UART to the heater. 5V bus -> use a level shifter to the ESP32!

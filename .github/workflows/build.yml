@@ -54,7 +54,7 @@ jobs:
 
       - name: Use the checked out component in the example
         run: |
-          sed 's|source: github://GitNik1/esphome-autoterm@main|source: components|' example.yaml > example-local.yaml
+          sed 's|source: github://GitNik1/esphome-autoterm@.*|source: components|' example.yaml > example-local.yaml
           grep -q 'source: components' example-local.yaml
           cp secrets.yaml.example secrets.yaml
 
