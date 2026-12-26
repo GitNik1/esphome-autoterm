@@ -31,6 +31,9 @@ static const Bytes RAMP_UP = {0xAA, 4, 0x13, 0, 0xF, 2, 4, 0, 0xA, 0x7F, 0, 0x80
 static const Bytes HEATING = {0xAA, 4, 0x13, 0, 0xF, 3, 0, 0, 0xC, 0x7F, 0, 0x7F, 1, 0xA1, 4, 0, 0x46, 0x46, 0, 0x96, 0, 0x96, 0, 0x60, 0x96, 0xBA};
 static const Bytes VENTILATION = {0xAA, 4, 0x13, 0, 0xF, 3, 0x23, 0, 0xF, 0x7F, 0, 0x82, 1, 0x22, 8, 0, 0x41, 0x42, 0, 0, 0, 0, 0, 0x60, 0xFB, 0x98};
 static const Bytes COOLDOWN = {0xAA, 4, 0x13, 0, 0xF, 4, 0, 0, 0xD, 0x7F, 0, 0x74, 1, 0xA2, 5, 0, 0x46, 0x47, 0, 0, 0, 0, 0x35, 0x60, 0xD9, 0x25};
+static const Bytes PURGE = {0xAA, 4, 0x13, 0, 0xF, 1, 1, 0, 0x15, 0x7F, 0, 0x83, 1, 0x30, 6, 0, 0x22, 0x17, 0, 0, 0, 0, 0, 0x61, 0xAE, 0x7E};
+static const Bytes WAITING = {0xAA, 4, 0x13, 0, 0xF, 1, 1, 0, 0x15, 0x7F, 0, 0x84, 1, 0x30, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0x61, 0x29, 0x91};
+static const Bytes NO_DEMAND = {0xAA, 4, 0x13, 0, 0xF, 3, 4, 0, 0x12, 0x7F, 0, 0x82, 1, 0xE1, 5, 0, 0x37, 0x38, 0, 0, 0, 0, 2, 0x61, 0xC9, 0x15};
 // Captured 5D status frames
 static const Bytes STANDBY_5D = {0xAA, 4, 0x12, 0, 0xF, 0, 1, 0, 0x1C, 0x1B, 0, 0x7A, 0x1A, 0, 0, 1, 0x2A, 0, 0, 0, 0, 0, 0, 0x3D, 0x55};
 static const Bytes PREHEAT_5D = {0xAA, 4, 0x12, 0, 0xF, 2, 1, 0, 0x1C, 0x1B, 0, 0x77, 0x1A, 0, 0, 1, 0x2A, 0xFF, 0, 0, 0, 0, 0, 0x59, 0x0D};
@@ -122,6 +125,12 @@ static void test_status_2d() {
   CHECK(r.state.state == "Ventilation" && !r.running.state);
   r.feed(COOLDOWN);
   CHECK(r.state.state == "Cooldown" && !r.running.state);
+  r.feed(PURGE);
+  CHECK(r.state.state == "Ignition" && r.running.state);
+  r.feed(WAITING);
+  CHECK(r.state.state == "Waiting" && !r.running.state);
+  r.feed(NO_DEMAND);
+  CHECK(r.state.state == "Shutdown" && !r.running.state);
 }
 
 static void test_phases() {
@@ -192,9 +201,15 @@ static void test_parser() {
 static void test_commands() {
   Rig r;
   r.hub.start_heater(MODE_POWER_LEVEL, 15, 5);
-  CHECK(r.hub.tx.back() == (Bytes{0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 4, 0xF, 0, 5, 0x7A, 0x1F}));
+  CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 4, 0xF, 2, 5, 0, 0}));
   r.hub.set_target_temperature(30);
-  CHECK(r.hub.tx.back() == (Bytes{0xAA, 3, 6, 0, 2, 0xFF, 0xFF, 2, 0x1E, 0, 5, 0xF7, 0x7C}));
+  CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 2, 0xFF, 0xFF, 2, 0x1E, 2, 5, 0, 0}));
+  for (uint8_t v : {0, 1, 2}) {  // 1 = stop at the target, everything else is off
+    r.hub.send_settings_air2d(MODE_BY_AIR_TEMP, 20, 5, v);
+    CHECK(r.hub.tx.back()[9] == (v == 1 ? 1 : 2));
+    r.hub.start_heater(MODE_BY_AIR_TEMP, 20, 5, v);
+    CHECK(r.hub.tx.back()[9] == (v == 1 ? 1 : 2));
+  }
   r.feed(STANDBY);
   CHECK(r.hub.ventilate(6));
   CHECK(r.hub.tx.back() == (Bytes{0xAA, 3, 4, 0, 0x23, 0xFF, 0xFF, 6, 0xF, 0xC5, 0xF}));
@@ -221,6 +236,22 @@ static void test_climate() {
     CHECK(r.climate.mode == climate::CLIMATE_MODE_HEAT);
     CHECK(r.climate.action == climate::CLIMATE_ACTION_HEATING);
   }
+  {  // warm enough: the climate stays on without heating, also after a reboot
+    Rig r;
+    r.feed(WAITING);
+    CHECK(r.climate.mode == climate::CLIMATE_MODE_HEAT && r.climate.action == climate::CLIMATE_ACTION_IDLE);
+    CHECK(!r.hub.ventilate(5));  // it has been started, like during the ignition
+    r.feed(HEATING);
+    CHECK(r.climate.action == climate::CLIMATE_ACTION_HEATING);
+    r.feed(NO_DEMAND);
+    CHECK(r.climate.mode == climate::CLIMATE_MODE_HEAT && r.climate.action == climate::CLIMATE_ACTION_IDLE);
+    r.feed(WAITING);
+    CHECK(r.climate.mode == climate::CLIMATE_MODE_HEAT && r.climate.action == climate::CLIMATE_ACTION_IDLE);
+    r.set_mode(climate::CLIMATE_MODE_OFF);
+    CHECK(r.sent(STOP) == 1);
+    r.feed(STANDBY);
+    CHECK(r.climate.mode == climate::CLIMATE_MODE_OFF && r.climate.action == climate::CLIMATE_ACTION_OFF);
+  }
   {  // OFF is sent even if the climate already shows OFF
     Rig r;
     r.set_mode(climate::CLIMATE_MODE_OFF);
@@ -241,7 +272,7 @@ static void test_climate() {
   {  // normal cycle
     Rig r;
     r.set_mode(climate::CLIMATE_MODE_HEAT);
-    CHECK(r.hub.tx.back() == (Bytes{0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 2, 0x14, 0, 5, r.hub.tx.back()[11], r.hub.tx.back()[12]}));
+    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 2, 0x14, 2, 5, 0, 0}));
     r.feed(RAMP_UP);
     r.feed(HEATING);
     CHECK(r.climate.action == climate::CLIMATE_ACTION_HEATING);
@@ -264,11 +295,11 @@ static void test_climate() {
     r.feed(STANDBY);
     CHECK(r.climate.published == published);
     r.set_mode(climate::CLIMATE_MODE_HEAT);
-    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 1, 0x14, 0, 5, 0, 0}));
+    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 1, 0xFF, 0xFF, 1, 0x14, 2, 5, 0, 0}));
     climate::ClimateCall call;
     call.target = 24.0f;
     r.climate.perform(call);
-    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 2, 0xFF, 0xFF, 1, 24, 0, 5, 0, 0}));
+    CHECK(r.hub.tx.back() == with_crc({0xAA, 3, 6, 0, 2, 0xFF, 0xFF, 1, 24, 2, 5, 0, 0}));
     r.feed(HEATING);
     CHECK(r.climate.current_temperature == 12 && r.climate.mode == climate::CLIMATE_MODE_HEAT);
     r.wait(10000);
@@ -462,7 +493,8 @@ struct SettingsRig {
   int own_power = -1;     // >= 0: heating to a temperature, reported in the power byte
   bool alive = true, accepts = true;
   bool ignore_ventilation = false;
-  int lose_writes = 0, lose_reads = 0;
+  bool keeps_ventilating = false;  // acknowledges a stop without ending the ventilation
+  int lose_writes = 0, lose_reads = 0, lose_stops = 0;
   size_t seen = 0;
   uint32_t last_request = 0;
   int ignored = 0;
@@ -489,13 +521,19 @@ struct SettingsRig {
     hub.rx.insert(hub.rx.end(), f.begin(), f.end());
   }
   void answer(const Bytes &f) {
-    const Bytes payload(f.begin() + 5, f.end() - 2);
+    Bytes payload(f.begin() + 5, f.end() - 2);
+    // recorded: 0 for "stop at target" does not change the stored value
+    if (f[4] <= 2 && payload.size() == 6 && payload[4] == 0) payload[4] = stored[4];
     switch (f[4]) {
       case 0x01:
         stored = payload;
-        fan_level = -1;
-        status = RAMP_UP;
         reply(1, payload);
+        // recorded: a start while ventilating is acknowledged, but the heater keeps ventilating
+        // and uses the power as the fan level
+        if (status == VENTILATION)
+          fan_level = payload[5];
+        else
+          status = RAMP_UP;
         break;
       case 0x02:
         if (!payload.empty()) {
@@ -515,7 +553,18 @@ struct SettingsRig {
         }
         break;
       case 0x03:
+        if (lose_stops > 0) {
+          lose_stops--;
+          return;
+        }
+        if (keeps_ventilating) {
+          reply(3, {});
+          return;
+        }
         status = STANDBY;
+        // recorded: the last fan level or the own power stays behind as the power setting
+        if (fan_level >= 0) stored[5] = fan_level;
+        if (own_power >= 0) stored[5] = own_power;
         fan_level = own_power = -1;
         reply(3, {});
         break;
@@ -582,7 +631,7 @@ static void test_settings() {
     r.run(30000);
     CHECK(r.reads() == 4 && published == 1 && r.writes() == 0);
   }
-  {  // a change is shown at once, written like the original panel does and confirmed
+  {  // a change is shown at once, written and confirmed
     SettingsRig r;
     r.stored = {0xFF, 0xFF, 2, 0xF, 0, 5};
     r.run(2000);
@@ -590,9 +639,8 @@ static void test_settings() {
     CHECK(r.temperature.state == 30 && r.writes() == 0);
     r.run(2000);
     CHECK(r.writes() == 1 && r.shows("By T panel", 30, 5, false));
-    bool captured = false;  // capture: 2d_target_temperature_change.txt
-    for (auto &f : r.hub.tx) captured |= f == (Bytes{0xAA, 3, 6, 0, 2, 0xFF, 0xFF, 2, 0x1E, 0, 5, 0xF7, 0x7C});
-    CHECK(captured);
+    // like the original panel (2d_target_temperature_change.txt), which sends 0 for "off"
+    CHECK(r.last(2)[2] == 0 && r.stored == (Bytes{0xFF, 0xFF, 2, 0x1E, 2, 5}));
   }
   {  // several changes at once go out together, the others keep the value of the heater
     SettingsRig r;
@@ -660,9 +708,9 @@ static void test_settings() {
     CHECK(r.power.state == 5);
     r.alive = true;
     r.hub.stop_heater();
-    r.stored = {0, 0x78, 4, 0xF, 0, 2};
+    r.stored = {0, 0x78, 4, 20, 0, 5};
     r.run(3000);
-    CHECK(r.power.state == 2 && r.writes() == 0);
+    CHECK(r.temperature.state == 20 && r.power.state == 5 && r.writes() == 1 && r.stored[5] == 5);
   }
   {  // while ventilating the power byte is the fan level, not the setting
     SettingsRig r;
@@ -675,7 +723,7 @@ static void test_settings() {
     CHECK(r.writes() == 0 && r.temperature.state == 20);
     r.stop.press();
     r.run(3000);
-    CHECK(r.stored == (Bytes{0xFF, 0xFF, 4, 20, 0, 5}) && r.shows("By power", 20, 5, false));
+    CHECK(r.stored == (Bytes{0xFF, 0xFF, 4, 20, 2, 5}) && r.shows("By power", 20, 5, false));
   }
   // ventilation started a moment ago: at no point of the polling cycle an older status
   // that still says standby lets a write slip in
@@ -719,10 +767,11 @@ static void test_settings() {
     r.hub.ventilate(9);
     r.run(12000);
     r.start.press();
-    r.run(1000);
-    CHECK(r.stored == (Bytes{0xFF, 0xFF, 4, 15, 0, 5}));
+    r.run(5000);
+    CHECK(r.status == RAMP_UP && r.stored == (Bytes{0xFF, 0xFF, 4, 15, 2, 5}));
   }
-  {  // reboot while ventilating: the power stays unknown until the setting can be read
+  {  // reboot while ventilating: the power stays unknown until the setting can be read. The
+     // heater has overwritten it by then, so there is nothing to restore.
     SettingsRig r;
     r.status = VENTILATION;
     r.fan_level = 9;
@@ -732,8 +781,8 @@ static void test_settings() {
     r.run(1000);
     CHECK(r.stored == (Bytes{0, 0x78, 4, 15, 0, 5}));
     r.stop.press();
-    r.run(4000);
-    CHECK(r.power.state == 5);
+    r.run(14000);
+    CHECK(r.power.state == 9 && r.writes() == 0);
   }
   {  // heating to a temperature: the heater reports the power it has chosen itself
     SettingsRig r;
@@ -741,16 +790,19 @@ static void test_settings() {
     r.run(2000);
     r.start.press();
     r.run(1000);
-    CHECK(r.stored == (Bytes{0xFF, 0xFF, 2, 20, 0, 8}));
+    CHECK(r.stored == (Bytes{0xFF, 0xFF, 2, 20, 2, 8}));
     r.own_power = 1;
     r.run(25000);
     CHECK(r.power.state == 8);
     r.temperature.perform(22);
     r.run(3000);
-    CHECK(r.writes() == 1 && r.stored == (Bytes{0xFF, 0xFF, 2, 22, 0, 8}));
+    CHECK(r.writes() == 1 && r.stored == (Bytes{0xFF, 0xFF, 2, 22, 2, 8}));
     r.power.perform(6);
     r.run(3000);
     CHECK(r.writes() == 2 && r.stored[5] == 6 && r.power.state == 6);
+    r.stop.press();  // the heater keeps its own 1, the setting comes back
+    r.run(14000);
+    CHECK(r.writes() == 3 && r.stored == (Bytes{0xFF, 0xFF, 2, 22, 2, 6}) && r.power.state == 6);
   }
   {  // start with all four values, also those that are not confirmed yet
     SettingsRig r;
@@ -796,6 +848,229 @@ static void test_settings() {
     r.hub.send_settings_air2d(MODE_BY_HEATER_TEMP, 20, 3, 1);
     r.run(1000);
     CHECK(r.stored == (Bytes{0xFF, 0xFF, 1, 20, 1, 3}) && r.shows("By T heater", 20, 3, true));
+  }
+}
+
+static void test_stop_at_target() {
+  {  // recorded: switched on and off again in standby
+    SettingsRig r;
+    r.run(2000);
+    r.stop_at_target.perform(true);
+    r.run(3000);
+    CHECK(r.stored[4] == 1 && r.stop_at_target.state && r.writes() == 1);
+    r.stop_at_target.perform(false);
+    r.run(3000);
+    CHECK(r.stored[4] == 2 && !r.stop_at_target.state && r.writes() == 2);
+    r.run(20000);
+    CHECK(!r.stop_at_target.state && r.writes() == 2);
+  }
+  {  // a heater that does not accept it shows its own value again
+    SettingsRig r;
+    r.stored = {0, 0x78, 4, 15, 1, 5};
+    r.accepts = false;
+    r.run(2000);
+    r.stop_at_target.perform(false);
+    r.run(20000);
+    CHECK(r.stop_at_target.state && r.writes() == 3);
+  }
+  {  // other settings leave it on
+    SettingsRig r;
+    r.stored = {0, 0x78, 4, 15, 1, 5};
+    r.run(2000);
+    r.temperature.perform(20);
+    r.run(3000);
+    CHECK(r.stored == (Bytes{0xFF, 0xFF, 4, 20, 1, 5}) && r.stop_at_target.state);
+    r.start.press();
+    r.run(12000);
+    CHECK(r.last(1)[9] == 1 && r.stored[4] == 1 && r.stop_at_target.state);
+    // a start without it (climate, lambda) switches it off
+    r.hub.start_heater(MODE_BY_HEATER_TEMP, 20, 5);
+    r.run(12000);
+    CHECK(r.stored[4] == 2 && !r.stop_at_target.state);
+  }
+}
+
+// The heater overwrites the power while ventilating and while heating to a temperature.
+static void test_power_restored() {
+  {  // recorded: 9, ventilation with level 6, 9, 3 and 1
+    SettingsRig r;
+    r.stored = {0, 0x78, 4, 15, 0, 9};
+    r.run(2000);
+    int published = 0;
+    r.power.add_on_state_callback([&](float) { published++; });
+    for (uint8_t level : {6, 9, 3, 1}) {
+      r.hub.ventilate(level);
+      r.run(12000);
+    }
+    CHECK(r.writes() == 0);
+    r.stop.press();
+    r.run(500);
+    CHECK(r.stored[5] == 1);
+    r.run(14000);
+    CHECK(r.stored == (Bytes{0xFF, 0xFF, 4, 15, 2, 9}) && r.writes() == 1);
+    CHECK(r.power.state == 9 && published == 0);
+    r.run(30000);
+    CHECK(r.writes() == 1);
+  }
+  {  // recorded: climate with its own power, the heater chooses 4 and 3 while heating
+    SettingsRig r;
+    r.stored = {0, 0x78, 4, 15, 0, 9};
+    r.run(2000);
+    r.hub.start_heater(MODE_BY_HEATER_TEMP, 20, 5);
+    r.run(12000);
+    CHECK(r.shows("By T heater", 20, 5, false));
+    r.own_power = 3;
+    r.run(12000);
+    CHECK(r.power.state == 5 && r.writes() == 0);
+    r.status = COOLDOWN;
+    r.run(12000);
+    CHECK(r.writes() == 0);
+    r.stop.press();
+    r.run(14000);
+    CHECK(r.stored == (Bytes{0xFF, 0xFF, 1, 20, 2, 9}) && r.shows("By T heater", 20, 9, false) && r.writes() == 1);
+    r.mode.perform(3);
+    r.run(3000);
+    r.start.press();
+    r.run(1000);
+    CHECK(r.stored == (Bytes{0xFF, 0xFF, 4, 20, 2, 9}));
+  }
+  {  // changed right before a climate start: the change is the setting that comes back
+    SettingsRig r;
+    r.run(2000);
+    r.power.perform(7);
+    r.hub.start_heater(MODE_BY_HEATER_TEMP, 20, 5);
+    r.run(5000);
+    r.own_power = 2;
+    r.run(5000);
+    r.stop.press();
+    r.run(14000);
+    CHECK(r.stored[5] == 7 && r.power.state == 7);
+  }
+  {  // changed while ventilating or right after it: the new value counts
+    for (uint32_t after : {0, 200, 1500, 11000}) {
+      SettingsRig r;
+      r.run(2000);
+      r.hub.ventilate(9);
+      r.run(5000);
+      if (after > 0) {
+        r.stop.press();
+        r.run(after);
+      }
+      r.power.perform(3);
+      if (after == 0) r.stop.press();
+      r.run(25000);
+      CHECK(r.stored[5] == 3 && r.power.state == 3);
+    }
+  }
+  {  // another setting changed while ventilating
+    SettingsRig r;
+    r.run(2000);
+    r.hub.start_heater(MODE_BY_HEATER_TEMP, 20, 8);
+    r.run(3000);
+    r.stop.press();
+    r.run(14000);
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.temperature.perform(25);
+    r.stop.press();
+    r.run(14000);
+    CHECK(r.stored == (Bytes{0xFF, 0xFF, 1, 25, 2, 5}) && r.power.state == 5);
+  }
+  {  // "By power": what the heater reports is the setting, also if a panel has changed it
+    SettingsRig r;
+    r.run(2000);
+    r.start.press();
+    r.run(5000);
+    r.stored[5] = 8;
+    r.run(12000);
+    CHECK(r.power.state == 8);
+    r.stored[5] = 6;  // changed a moment before the stop
+    r.stop.press();
+    r.run(14000);
+    CHECK(r.power.state == 6 && r.stored[5] == 6 && r.writes() == 0);
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 4);  // from a lambda
+    r.run(5000);
+    r.stop.press();
+    r.run(1500);
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.stop.press();
+    r.run(14000);
+    CHECK(r.power.state == 4 && r.stored[5] == 4);
+  }
+  {  // refused by the heater: a few attempts, then its value is shown
+    SettingsRig r;
+    r.run(2000);
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.accepts = false;
+    r.stop.press();
+    r.run(60000);
+    CHECK(r.writes() == 3 && r.power.state == 9);
+  }
+  {  // a lost write is repeated
+    SettingsRig r;
+    r.run(2000);
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.lose_writes = 2;
+    r.stop.press();
+    r.run(20000);
+    CHECK(r.writes() == 3 && r.stored[5] == 5 && r.power.state == 5);
+  }
+  {  // the same after an earlier change was refused: all attempts are available again
+    SettingsRig r;
+    r.run(2000);
+    r.accepts = false;
+    r.temperature.perform(20);
+    r.run(10000);
+    r.accepts = true;
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.lose_writes = 2;
+    r.stop.press();
+    r.run(20000);
+    CHECK(r.stored[5] == 5 && r.power.state == 5);
+  }
+  {  // "By power" start whose reply is lost, stopped before the next read
+    SettingsRig r;
+    r.run(2000);
+    r.alive = false;
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 4);
+    r.run(500);
+    r.alive = true;
+    r.stored = {0xFF, 0xFF, 4, 15, 2, 4};
+    r.stop.press();
+    r.run(1500);
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.stop.press();
+    r.run(14000);
+    CHECK(r.stored[5] == 4 && r.power.state == 4);
+  }
+  {  // start before the setting has been restored
+    SettingsRig r;
+    r.run(2000);
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.stop.press();
+    r.run(1200);
+    r.start.press();
+    r.run(1000);
+    CHECK(r.stored[5] == 5);
+  }
+  {  // without the settings entities nothing is written
+    SettingsRig r(false);
+    r.run(2000);
+    r.hub.request_settings_air2d();
+    r.run(500);
+    r.hub.ventilate(9);
+    r.run(3000);
+    r.stop.press();
+    r.run(3000);
+    r.hub.request_settings_air2d();
+    r.run(30000);
+    CHECK(r.writes() == 0 && r.power.state == 9);
   }
 }
 
@@ -964,8 +1239,9 @@ static void test_ventilation() {
     r.hub.start_heater(MODE_POWER_LEVEL, 15, 5);
     CHECK(r.fan.state);
     r.fan.turn_off();
-    r.run(3000);
-    CHECK(r.sent_stops() == 0 && !r.fan.state);
+    r.run(5000);
+    CHECK(r.sent_stops() == 1 && !r.fan.state);  // only the one before the start
+    CHECK(r.count(0x01) == 1 && r.status == RAMP_UP);
   }
   {  // ignored by the heater: the entity shows it after a few seconds
     VentRig r;
@@ -1070,6 +1346,226 @@ static void test_ventilation() {
   }
 }
 
+// Milliseconds until the start command is sent, -1 = not within the limit.
+static int time_to_start(VentRig &r, int limit) {
+  for (int t = 0; t < limit; t += 10) {
+    if (r.count(0x01) > 0) return t;
+    r.run(10);
+  }
+  return -1;
+}
+
+static void test_start_while_ventilating() {
+  {  // climate from FAN_ONLY to HEAT: stop, wait for standby, start
+    VentRig r;
+    r.run(2000);
+    r.set_mode(climate::CLIMATE_MODE_FAN_ONLY, climate::CLIMATE_FAN_LOW);
+    r.run(5000);
+    CHECK(r.status == VENTILATION && !r.hub.start_is_waiting());
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    CHECK(r.hub.start_is_waiting());
+    r.run(100);
+    CHECK(r.sent_stops() == 1 && r.count(0x01) == 0);
+    const int t = time_to_start(r, 10000);
+    CHECK(t >= 1900 && t <= 3500);
+    CHECK(!r.hub.start_is_waiting() && r.climate.mode == climate::CLIMATE_MODE_HEAT);
+    r.run(30000);
+    CHECK(r.status == RAMP_UP && r.count(0x01) == 1 && r.sent_stops() == 1);
+    CHECK(r.climate.mode == climate::CLIMATE_MODE_HEAT && r.climate.action == climate::CLIMATE_ACTION_HEATING);
+    CHECK(!r.fan.state);
+  }
+  {  // from standby nothing changes: no stop, no waiting
+    VentRig r;
+    r.run(2000);
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    CHECK(!r.hub.start_is_waiting());
+    r.run(400);
+    CHECK(r.count(0x01) == 1 && r.sent_stops() == 0);
+  }
+  {  // start button: the power setting, not the fan level
+    VentRig r(true);
+    r.stored = {0, 0x78, 4, 0x14, 2, 3};
+    r.run(5000);
+    r.fan.turn_on(7);
+    r.run(15000);
+    r.start.press();
+    r.run(8000);
+    CHECK(r.status == RAMP_UP && r.sent_stops() == 1 && r.count(0x01) == 1);
+    CHECK((r.stored == Bytes{0xFF, 0xFF, 4, 0x14, 2, 3}));
+    r.stop.press();
+    r.run(15000);
+    CHECK(r.status == STANDBY && r.stored[5] == 3 && r.power.state == 3);
+  }
+  {  // heating to a temperature afterwards does not lose the power setting either
+    VentRig r(true);
+    r.stored = {0, 0x78, 4, 0x14, 2, 9};
+    r.run(5000);
+    r.fan.turn_on(2);
+    r.run(15000);
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    r.run(8000);
+    CHECK(r.status == RAMP_UP && r.count(0x01) == 1);
+    r.own_power = 4;
+    r.run(15000);
+    r.set_mode(climate::CLIMATE_MODE_OFF);
+    r.run(15000);
+    CHECK(r.status == STANDBY && r.stored[5] == 9 && r.power.state == 9);
+  }
+  for (int how = 0; how < 3; how++) {  // switched off while the start is waiting: no ignition
+    VentRig r(true);
+    r.run(5000);
+    r.fan.turn_on(5);
+    r.run(5000);
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    r.run(1500);
+    CHECK(r.hub.start_is_waiting() && r.status == STANDBY);
+    if (how == 0) r.stop.press();
+    if (how == 1) r.set_mode(climate::CLIMATE_MODE_OFF);
+    if (how == 2) r.hub.stop_heater();
+    CHECK(!r.hub.start_is_waiting());
+    r.run(40000);
+    CHECK(r.count(0x01) == 0 && r.status == STANDBY && r.climate.mode == climate::CLIMATE_MODE_OFF);
+  }
+  for (bool by_climate : {false, true}) {  // ventilation again instead: no ignition either
+    VentRig r;
+    r.run(2000);
+    r.fan.turn_on(5);
+    r.run(5000);
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    r.run(1500);
+    if (by_climate)
+      r.set_mode(climate::CLIMATE_MODE_FAN_ONLY);
+    else
+      r.fan.turn_on(8);
+    CHECK(!r.hub.start_is_waiting());
+    r.run(40000);
+    CHECK(r.count(0x01) == 0 && r.status == VENTILATION && r.fan.state);
+    CHECK(r.climate.mode == climate::CLIMATE_MODE_FAN_ONLY);
+  }
+  {  // changes while waiting are part of the start, nothing else is written
+    VentRig r(true);
+    r.stored = {0, 0x78, 4, 0x14, 2, 3};
+    r.run(5000);
+    r.fan.turn_on(5);
+    r.run(5000);
+    const int writes = r.writes();
+    r.start.press();
+    r.run(500);
+    r.power.perform(8);
+    r.stop_at_target.perform(true);
+    r.run(700);
+    CHECK(r.count(0x01) == 0);
+    r.run(6000);
+    CHECK((r.stored == Bytes{0xFF, 0xFF, 4, 0x14, 1, 8}));
+    r.run(15000);
+    CHECK(r.writes() == writes && r.power.state == 8 && r.stop_at_target.state);
+  }
+  {  // new target of the climate while waiting
+    VentRig r;
+    r.run(2000);
+    r.set_mode(climate::CLIMATE_MODE_FAN_ONLY);
+    r.run(5000);
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    r.run(500);
+    climate::ClimateCall call;
+    call.target = 26;
+    r.climate.perform(call);
+    r.run(6000);
+    CHECK(r.writes() == 0 && r.count(0x01) == 1 && r.last(0x01)[8] == 26);
+  }
+  {  // requested twice: started once, with the last values
+    VentRig r;
+    r.run(2000);
+    r.hub.ventilate(5);
+    r.run(5000);
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 4);
+    r.run(1500);
+    CHECK(r.hub.get_phase() == AutotermPhase::STANDBY);
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 7);
+    r.run(1000);
+    CHECK(r.hub.start_is_waiting() && r.count(0x01) == 0);  // waits for standby again
+    r.run(20000);
+    CHECK(r.count(0x01) == 1 && r.last(0x01)[10] == 7 && r.status == RAMP_UP);
+  }
+  {  // right behind the ventilation command, the status still says standby
+    VentRig r;
+    r.run(2000);
+    r.hub.ventilate(5);
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 4);
+    const int t = time_to_start(r, 10000);
+    CHECK(t >= 2000 && t <= 5000);
+    r.run(3000);
+    CHECK(r.count(0x23) == 1 && r.sent_stops() == 1 && r.status == RAMP_UP);
+  }
+  {  // stop lost twice: repeated, then started
+    VentRig r;
+    r.run(2000);
+    r.hub.ventilate(5);
+    r.run(5000);
+    r.lose_stops = 2;
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 4);
+    r.run(1900);
+    CHECK(r.count(0x01) == 0 && r.status == VENTILATION);
+    r.run(8000);
+    CHECK(r.sent_stops() == 3 && r.count(0x01) == 1 && r.status == RAMP_UP);
+  }
+  {  // the heater keeps ventilating: dropped, also if it reaches standby later
+    VentRig r;
+    r.run(2000);
+    r.set_mode(climate::CLIMATE_MODE_FAN_ONLY);
+    r.run(5000);
+    r.keeps_ventilating = true;
+    r.set_mode(climate::CLIMATE_MODE_HEAT);
+    r.run(14900);
+    CHECK(r.hub.start_is_waiting());
+    r.run(200);
+    CHECK(!r.hub.start_is_waiting());
+    r.run(10000);
+    CHECK(r.climate.mode == climate::CLIMATE_MODE_FAN_ONLY);
+    r.status = STANDBY;
+    r.fan_level = -1;
+    r.run(30000);
+    CHECK(r.count(0x01) == 0 && r.climate.mode == climate::CLIMATE_MODE_OFF);
+  }
+  {  // standby has to last: a single report is not enough
+    Rig r;
+    r.feed(VENTILATION);
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 4);
+    r.feed(STANDBY);  // before the stop was acknowledged, may be older
+    r.feed(STOP_ACK);
+    r.wait(2500);
+    CHECK(r.hub.start_is_waiting());
+    r.feed(STANDBY);
+    r.wait(1900);
+    r.feed(VENTILATION);
+    r.wait(200);
+    CHECK(r.hub.start_is_waiting());
+    r.feed(STANDBY);
+    r.wait(1900);
+    CHECK(r.hub.start_is_waiting());
+    r.wait(200);
+    CHECK(!r.hub.start_is_waiting());
+  }
+  {  // connection lost while waiting: dropped, nothing is started when the heater is back
+    VentRig r;
+    r.run(2000);
+    r.hub.ventilate(5);
+    r.run(5000);
+    r.alive = false;
+    r.hub.start_heater(MODE_POWER_LEVEL, 15, 4);
+    r.run(11000);
+    CHECK(!r.hub.start_is_waiting());
+    r.alive = true;
+    r.run(30000);
+    CHECK(r.count(0x01) == 0 && r.status == STANDBY);  // the stop is still repeated
+  }
+  {  // Flow 5D: unchanged, its start is sent at once
+    Rig r(MODEL_FLOW_5D, true);
+    r.hub.start_heater(MODE_BY_HEATER_TEMP, 40, 5);
+    CHECK(!r.hub.start_is_waiting() && r.hub.tx.size() == 1 && r.hub.tx[0][4] == 1);
+  }
+}
+
 int main() {
   test_status_2d();
   test_phases();
@@ -1081,8 +1577,11 @@ int main() {
   test_link();
   test_error();
   test_settings();
+  test_stop_at_target();
+  test_power_restored();
   test_tx_gap();
   test_ventilation();
+  test_start_while_ventilating();
   std::printf("%d checks, %d failed\n", checks, failed);
   return failed != 0;
 }

@@ -67,15 +67,23 @@ FF FF | MODE | TEMP | VENT | POWER
 | 0–1 | `FF FF` | Work time in minutes (uint16 BE) in other notes; reads `00 78` = 120 or `FF FF` here |
 | 2   | MODE    | `01` = heater temp · `02` = panel temp · `03` = air temp · `04` = power level       |
 | 3   | TEMP    | Target in °C (log: `11` → `1E` = 17 → 30 °C while adjusting)                        |
-| 4   | VENT    | `00` = reduce power at the target · `01` = stop burning above the target, restart below |
+| 4   | VENT    | `01` = stop burning above the target, restart below · `02` = off, reduce the power at the target · `00` = not set (see below) |
 | 5   | POWER   | Power level `0`–`9`, not always the setting when read (see below)                   |
 
-A write is answered with the same payload. The next read (LEN 0) returned the new values in
-the captures, so read again to be sure that a value was accepted.
+A write is answered with the payload, except for VENT `00` (see below). While the heater is
+heating to a temperature, the reply also repeats a POWER that it does not use. Read again
+(LEN 0) to be sure that a value was accepted.
+
+**VENT:** `00` does not switch it off. An Air 2D that had stored `01` answered `00` with `01`
+and kept it, both in a write (`02`) and in a start (`01`). `02` switches it off: the same heater
+accepted it and returned `02` in every read afterwards. The schroeder-robert and kalutep notes
+also list `02` as "off". The panel in our captures always sends `00`.
 
 **POWER when reading:** while ventilating it contains the fan level (`05` → `06` → `07` in the
-`2d_ventilation_level_*.txt` captures). According to the kalutep notes the heater also puts its
-current power there while it is heating to a temperature. Do not write such a value back.
+`2d_ventilation_level_*.txt` captures), while heating to a temperature the level the heater has
+chosen itself (`05` → `04` → `03` in a run with MODE `01`). This value **stays behind as the
+setting** when the heater is back in standby: 9 before, 6 after ventilating with level 6. The
+component writes the previous value again.
 
 ## 4. Ventilation payload (CMD `23`, LEN 4)
 
@@ -93,6 +101,11 @@ The reply repeats the payload with the actual fan speed in the last byte (e.g. `
 
 In the captures the panel starts ventilation only from standby. The reaction of a burning heater
 is unknown, so the component does not send `23` in that state.
+
+**A start (`01`) while ventilating does not ignite.** An Air 2D acknowledged it five times with the
+usual reply and took over mode, target and power, but stayed in state 3.23 and used the power as the
+fan level. After a stop (`03`) it reports standby within a second, and the same start ignites from
+there. The component therefore stops the ventilation first.
 
 ---
 
@@ -136,18 +149,28 @@ Notes:
 |-------|-----|------------------------------|-----------------------------------------------|-----------------|
 | 0.1   | `0` | Standby                      | yes                                           | `Standby`       |
 | 1.0   | `1` | Start sequence / purge       | yes, first state after the start command      | `Ignition`      |
-| 1.1   | `6` | Purge                        | yes                                           | `Ignition`      |
+| 1.1   | `6` | Purge, waiting for demand    | yes                                           | `Ignition`, with P11 = 0 `Waiting` |
 | 2.0–2.3 | `1` | Glow plug, ignition        | 2.0–2.2                                       | `Ignition`      |
 | 2.4   | `1` | Ramp-up, flame burning       | yes                                           | `Heating`       |
-| 3.0   | `4` | **Regular heating**          | one frame, see below                          | `Heating`       |
-| 3.4   | –   | Stopping                     | no, from other notes                          | `Shutdown`      |
+| 3.0   | `4` | **Regular heating**          | yes                                           | `Heating`       |
+| 3.4   | `5` | Stops burning, no demand     | yes, far above the target                     | `Shutdown`      |
 | 3.`23` | `8` | Ventilation only            | yes                                           | `Ventilation`   |
 | 4.0   | `5` | Cooling down after a stop    | yes                                           | `Cooldown`      |
 
-The major state `3` alone is ambiguous. That 3.0 means regular heating and not a shutdown
-follows from `2d_heating_until_warm.txt`: it comes right after 2.4 without any stop
-command, with the fuel pump still at 1.5 Hz and the temperature still rising. The kalutep
-notes describe 3.0 the same way.
+The major state `3` alone is ambiguous. 3.0 means regular heating and not a shutdown: in a run
+with this component it followed two minutes after 2.4 had begun and lasted until the stop
+command, with the fuel pump running and the temperature rising. A stop then led directly to 4.0.
+
+A start normally passes 1.1 within two seconds. Started with MODE `01` while the intake air (P3)
+is above the target, an Air 2D **waits in 1.1**, with the combustion fan at 0 (P11 and P12), no glow
+plug and no fuel. Raising the target from 4 to 30 °C after 73 s at 21 °C intake air led to 2.0 within
+a second. So a waiting heater can ignite by itself at any time. A stop from 1.1 leads directly to
+standby, without cooling down.
+
+3.4 followed when the target was lowered from 30 to 4 °C while heating at 18 °C intake air, with VENT
+`02`: the fuel pump stopped within seconds, the glow plug came on for a while and the fan kept
+running at 50. A stop after 2.5 minutes led to 4.0. What follows without a stop has not been
+recorded, probably waiting in 1.1.
 
 ### Error codes
 
@@ -194,25 +217,23 @@ Ventilation:  AA,4,13,0,F, 3,23,0,12,7F,0,83,1,24,8,0,41,42,0,0,0,0,0,60, ..   (
 
 ## 7. Open points
 
-1. **State 3.0**: only one frame captured. A longer capture of regular heating would
-   confirm it.
+1. **State 3.4**: seen when there is no demand, not after a stop (3.0 goes directly to 4.0). The
+   state after it has not been recorded.
 2. **P4**: needs a capture with a connected external sensor.
 3. **P13–P16**: unknown, see the table.
-4. **VENT (settings byte 4)**: `01` appears only in two settings replies
-   (`2d_panel_temperature.txt`), all others have `00`. The meaning is from the kalutep notes
-   and the PU-27 manual (`-` / `+`). Writing it from the component is untested.
+4. **VENT (settings byte 4)**: what it does at the target is from the kalutep notes and the PU-27
+   manual (`-` / `+`), not from our own captures. With `02` the heater still stops burning when it
+   is far above the target (14 °C in our run).
 5. **Work time (settings bytes 0–1)**: whether `FF FF` means "unlimited" is not confirmed.
 6. **Keepalive (`11`)**: the frame must be sent in every polling cycle, otherwise the
    heater stays in ignition (reproduced). The component sends 20 °C if no
    `panel_temperature` sensor is configured.
 7. **Error codes (P2)**: needs a capture of a real fault.
-8. **MODE `01` (heater temp)**: never captured. That the heater then regulates against its
-   intake air (P3) is taken from other notes. P3 fell from 18 to 11 °C while heating in
-   `2d_heating_until_warm.txt`, so it depends on where the heater draws its air from.
-9. **Ventilation levels** other than 5, 6 and 7 have not been captured.
-10. **Writing settings (`02`)** from the component is implemented but not confirmed on a
-    heater. The frames are identical to those of the panel, which only changed TEMP in the
-    captures. Needed: a check of MODE, VENT and POWER.
+8. **MODE `01` (heater temp)**: it reacts to the target as if it regulates against its intake air
+   (P3), see 1.1 and 3.4 above. Regulating close to the target has not been recorded. P3 fell from
+   18 to 11 °C while heating in `2d_heating_until_warm.txt`, so it depends on where the heater
+   draws its air from.
+9. **Ventilation levels**: 1, 3, 5, 6, 7 and 9 have been accepted, 2, 4 and 8 have not been tried.
 
 ---
 

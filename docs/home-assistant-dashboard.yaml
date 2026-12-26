@@ -1,0 +1,295 @@
+# Home Assistant dashboard for the Air 2D, built-in cards only.
+#
+# Settings > Dashboards > Add dashboard > New dashboard from scratch, open it, then
+# Edit > three dots > Raw configuration editor and replace everything with this file.
+#
+# Written for the entities in example.yaml. Your entity IDs can start differently: replace
+# "autoterm_2d_heater" with the beginning of your own, and remove the cards you have no entity for.
+views:
+  - title: Air 2D
+    path: heater
+    type: sections
+    max_columns: 3
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Air 2D
+            icon: mdi:radiator
+          - type: tile
+            entity: sensor.autoterm_2d_heater_state
+            name: 'Off'
+            icon: mdi:power
+            color: grey
+            state_content:
+              - state
+              - last_changed
+            visibility:
+              - condition: state
+                entity: sensor.autoterm_2d_heater_state
+                state: Standby
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: sensor.autoterm_2d_heater_state
+            name: Heating
+            icon: mdi:fire
+            color: deep-orange
+            state_content:
+              - state
+              - last_changed
+            visibility:
+              - condition: state
+                entity: sensor.autoterm_2d_heater_state
+                state:
+                  - Ignition
+                  - Heating
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: sensor.autoterm_2d_heater_state
+            name: On, ignites when heat is needed
+            icon: mdi:timer-sand
+            color: blue
+            state_content:
+              - state
+              - last_changed
+            visibility:
+              - condition: state
+                entity: sensor.autoterm_2d_heater_state
+                state: Waiting
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: sensor.autoterm_2d_heater_state
+            name: Cooling down
+            icon: mdi:fan
+            color: amber
+            state_content:
+              - state
+              - last_changed
+            visibility:
+              - condition: state
+                entity: sensor.autoterm_2d_heater_state
+                state:
+                  - Shutdown
+                  - Cooldown
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: sensor.autoterm_2d_heater_state
+            name: Ventilating
+            icon: mdi:fan
+            color: cyan
+            state_content:
+              - state
+              - last_changed
+            visibility:
+              - condition: state
+                entity: sensor.autoterm_2d_heater_state
+                state: Ventilation
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: sensor.autoterm_2d_heater_state
+            name: No connection, may still be heating
+            icon: mdi:fire-alert
+            color: red
+            state_content:
+              - state
+              - last_changed
+            visibility:
+              - condition: state
+                entity: sensor.autoterm_2d_heater_state
+                state_not:
+                  - Standby
+                  - Ignition
+                  - Waiting
+                  - Heating
+                  - Shutdown
+                  - Cooldown
+                  - Ventilation
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: sensor.autoterm_2d_heater_error
+            name: Error
+            icon: mdi:alert
+            color: red
+            visibility:
+              - condition: state
+                entity: sensor.autoterm_2d_heater_error
+                state_not:
+                  - OK
+                  - Unknown
+                  - unknown
+                  - unavailable
+            grid_options:
+              columns: 12
+          - type: thermostat
+            entity: climate.autoterm_2d_heater
+            name: Heater
+            show_current_as_primary: false
+            features:
+              - type: climate-hvac-modes
+                hvac_modes:
+                  - 'off'
+                  - heat
+                  - fan_only
+              - type: climate-fan-modes
+                style: icons
+                fan_modes:
+                  - low
+                  - medium
+                  - high
+            grid_options:
+              columns: full
+      - type: grid
+        cards:
+          - type: heading
+            heading: Settings
+            icon: mdi:cog
+          - type: tile
+            entity: select.autoterm_2d_heater_mode
+            name: Mode
+            icon: mdi:thermostat-auto
+            features:
+              - type: select-options
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: number.autoterm_2d_heater_target_temperature
+            name: Target temperature
+            icon: mdi:thermometer-check
+            features:
+              - type: numeric-input
+                style: buttons
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: number.autoterm_2d_heater_power
+            name: Power
+            icon: mdi:speedometer
+            features:
+              - type: numeric-input
+                style: buttons
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: switch.autoterm_2d_heater_stop_at_target
+            name: Stop at target
+            icon: mdi:thermometer-off
+            features:
+              - type: toggle
+            features_position: inline
+            grid_options:
+              columns: 12
+          - type: tile
+            entity: button.autoterm_2d_heater_start
+            name: Start
+            icon: mdi:play
+            color: deep-orange
+            hide_state: true
+            tap_action:
+              action: perform-action
+              perform_action: button.press
+              target:
+                entity_id: button.autoterm_2d_heater_start
+              confirmation:
+                text: Start the heater? Exhaust and air intake must be clear.
+            icon_tap_action:
+              action: perform-action
+              perform_action: button.press
+              target:
+                entity_id: button.autoterm_2d_heater_start
+              confirmation:
+                text: Start the heater? Exhaust and air intake must be clear.
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: button.autoterm_2d_heater_stop
+            name: Stop
+            icon: mdi:stop
+            color: red
+            hide_state: true
+            tap_action:
+              action: perform-action
+              perform_action: button.press
+              target:
+                entity_id: button.autoterm_2d_heater_stop
+            icon_tap_action:
+              action: perform-action
+              perform_action: button.press
+              target:
+                entity_id: button.autoterm_2d_heater_stop
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: fan.autoterm_2d_heater_ventilation
+            name: Ventilation
+            icon: mdi:fan
+            color: cyan
+            state_content: state
+            features:
+              - type: fan-speed
+            grid_options:
+              columns: 12
+      - type: grid
+        cards:
+          - type: heading
+            heading: Status
+            icon: mdi:information-outline
+          - type: tile
+            entity: sensor.autoterm_2d_heater_state
+            name: State
+            icon: mdi:state-machine
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: sensor.autoterm_2d_heater_error
+            name: Error
+            icon: mdi:alert-circle-outline
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: binary_sensor.autoterm_2d_heater_connected
+            name: Heater bus
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: sensor.autoterm_2d_heater_voltage
+            name: Voltage
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: sensor.autoterm_2d_heater_intake_temperature
+            name: Intake air
+            icon: mdi:thermometer
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: sensor.autoterm_2d_heater_core_temperature
+            name: Heat exchanger
+            icon: mdi:thermometer-high
+            grid_options:
+              columns: 6
+          - type: history-graph
+            hours_to_show: 6
+            entities:
+              - entity: sensor.autoterm_2d_heater_core_temperature
+                name: Heat exchanger
+                color: red
+              - entity: sensor.autoterm_2d_heater_intake_temperature
+                name: Intake air
+                color: blue
+            grid_options:
+              columns: full
+              rows: 4
+          - type: history-graph
+            hours_to_show: 6
+            entities:
+              - entity: sensor.autoterm_2d_heater_state
+                name: State
+            grid_options:
+              columns: full
+              rows: auto

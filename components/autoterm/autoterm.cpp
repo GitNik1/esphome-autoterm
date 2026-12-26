@@ -63,6 +63,7 @@ void Autoterm::loop() {
   this->parse_buffer_();
   this->send_next_();
   this->check_stop_();
+  this->check_start_();
   this->check_settings_();
   this->check_fan_level_();
   this->check_link_();
@@ -134,8 +135,9 @@ void Autoterm::handle_frame_(const uint8_t *frame) {
         this->fan_level_ = payload[2];
       break;
     case AT_CMD_STOP:
-      if (this->stop_pending_)
+      if (this->stop_pending_) {
         ESP_LOGD(TAG, "Stop acknowledged");
+      }
       this->stop_pending_ = false;
       break;
     default:
@@ -172,7 +174,11 @@ void Autoterm::handle_status_2d_(const uint8_t *p, uint8_t len) {
   uint8_t fan_act = p[12];
   float fuel_hz = p[14] * 0.01f;
   uint8_t op_state = p[9];
-  AutotermPhase phase = op_state == AT_2D_OP_VENTILATION ? AutotermPhase::VENTILATION : decode_phase(p[0], p[1]);
+  AutotermPhase phase = decode_phase(p[0], p[1]);
+  if (op_state == AT_2D_OP_VENTILATION)
+    phase = AutotermPhase::VENTILATION;
+  else if (p[0] == AT_STATE_PURGE && op_state == AT_2D_OP_PURGE && fan_set == 0)
+    phase = AutotermPhase::WAITING;
   bool running = phase == AutotermPhase::IGNITION || phase == AutotermPhase::HEATING;
 
   this->status_received_(phase, p[2]);
@@ -209,7 +215,6 @@ void Autoterm::handle_status_5d_(const uint8_t *p, uint8_t len) {
   float voltage = ((p[5] << 8) | p[6]) * 0.1f;            // uint16 BE / 10
   float temp3 = (float) (int8_t) p[3];                    // ~28 C (tentative)
   float core_temp = (float) (int8_t) p[7];                // ~26 C, likely heat-exchanger
-  bool glow = p[12] != 0x00;
 
   this->status_received_(phase, p[2]);
   if (this->voltage_sensor_ != nullptr) this->voltage_sensor_->publish_state(voltage);
@@ -221,7 +226,7 @@ void Autoterm::handle_status_5d_(const uint8_t *p, uint8_t len) {
   if (this->running_binary_ != nullptr) this->running_binary_->publish_state(phase != AutotermPhase::STANDBY);
 
   ESP_LOGD(TAG, "[5D] state=%u.%u V=%.1f coolant=%.0f t3=%.0f core=%.0f glow=%u",
-           p[0], p[1], voltage, coolant, temp3, core_temp, glow);
+           p[0], p[1], voltage, coolant, temp3, core_temp, p[12] != 0);
 
   this->status_callback_.call(AutotermStatus{phase, coolant, NAN});
 }
@@ -234,6 +239,9 @@ void Autoterm::status_received_(AutotermPhase phase, uint8_t error) {
     this->phase_ = phase;
     if (phase != AutotermPhase::VENTILATION)
       this->fan_level_ = -1;
+    if (phase == AutotermPhase::VENTILATION ||
+        (phase != AutotermPhase::STANDBY && this->known_[SETTING_MODE] != MODE_POWER_LEVEL))
+      this->power_overwritten_ = true;
   }
   if (this->link_lost_) {
     this->link_lost_ = false;
@@ -246,6 +254,14 @@ void Autoterm::status_received_(AutotermPhase phase, uint8_t error) {
   if (this->stop_pending_ && this->stop_attempts_ > 1 &&
       (phase == AutotermPhase::STANDBY || phase == AutotermPhase::SHUTDOWN || phase == AutotermPhase::COOLDOWN))
     this->stop_pending_ = false;
+
+  // Only a standby that is reported after the acknowledged stop counts for a waiting start.
+  if (phase != AutotermPhase::STANDBY || this->stop_pending_) {
+    this->standby_seen_ = false;
+  } else if (!this->standby_seen_) {
+    this->standby_seen_ = true;
+    this->standby_ms_ = millis();
+  }
 
   if (error == this->last_error_)
     return;
@@ -289,6 +305,10 @@ void Autoterm::check_link_() {
   }
   this->settings_step_ = SettingsStep::IDLE;
   this->settings_known_ = false;
+  if (this->start_after_stop_) {
+    this->start_after_stop_ = false;
+    ESP_LOGW(TAG, "The waiting start is dropped");
+  }
 
   this->status_callback_.call(AutotermStatus{AutotermPhase::NO_CONNECTION, NAN, NAN});
 }
@@ -328,6 +348,8 @@ const char *Autoterm::phase_to_string_(AutotermPhase phase) {
       return "Standby";
     case AutotermPhase::IGNITION:
       return "Ignition";
+    case AutotermPhase::WAITING:
+      return "Waiting";
     case AutotermPhase::HEATING:
       return "Heating";
     case AutotermPhase::SHUTDOWN:
@@ -490,12 +512,29 @@ bool Autoterm::take_settings_(const uint8_t *p, bool power_valid) {
   }
   this->known_[SETTING_MODE] = p[2];
   this->known_[SETTING_TEMPERATURE] = p[3];
-  this->known_[SETTING_VENTILATION] = p[4] != 0;
+  this->known_[SETTING_VENTILATION] = p[4] == AT_STOP_AT_TARGET_ON;
   // After a reboot while heating, the current power is the best value available.
   if (power_valid || (!this->settings_known_ && this->phase_ != AutotermPhase::VENTILATION)) {
     this->known_[SETTING_POWER] = p[5];
     this->settings_known_ = true;
   }
+  // The setting itself is only visible in standby or with "By power". The reply to a start in a
+  // temperature mode contains the level to begin with.
+  const uint8_t power_bit = 1 << SETTING_POWER;
+  if (!power_valid || (this->dirty_ & power_bit) ||
+      (this->phase_ != AutotermPhase::STANDBY && p[2] != MODE_POWER_LEVEL))
+    return true;
+  if (this->phase_ == AutotermPhase::STANDBY && this->power_overwritten_) {
+    this->power_overwritten_ = false;
+    if (this->settings_sync_ && this->kept_power_ >= 0 && this->kept_power_ != p[5]) {
+      ESP_LOGD(TAG, "[2D] power %u was overwritten by the heater, writing %d again", p[5], this->kept_power_);
+      this->wanted_[SETTING_POWER] = this->kept_power_;
+      this->dirty_ |= power_bit;
+      this->settings_attempts_ = 0;
+      return true;
+    }
+  }
+  this->kept_power_ = p[5];
   return true;
 }
 
@@ -505,6 +544,8 @@ bool Autoterm::take_settings_(const uint8_t *p, bool power_valid) {
 void Autoterm::check_settings_() {
   if (!this->settings_sync_ || this->phase_ == AutotermPhase::NO_CONNECTION || !this->tx_gap_())
     return;
+  if (this->start_after_stop_)
+    return;  // the start contains all settings
   const uint32_t now = millis();
 
   switch (this->settings_step_) {
@@ -561,6 +602,8 @@ void Autoterm::finish_settings_write_(bool replied, bool power_valid) {
       this->known_[i] = this->sent_[i];  // cannot be read right now
     if (replied && this->known_[i] == this->sent_[i]) {
       this->dirty_ &= ~bit;
+      if (i == SETTING_POWER)
+        this->kept_power_ = this->sent_[i];
     } else {
       failed |= bit;
     }
@@ -611,6 +654,7 @@ void Autoterm::change_setting(AutotermSetting setting, uint8_t value) {
   this->wanted_[setting] = value;
   this->dirty_ |= 1 << setting;
   this->settings_attempts_ = 0;
+  this->start_settings_[setting] = value;  // in case a start is waiting
   this->publish_settings_();
 }
 
@@ -627,12 +671,18 @@ void Autoterm::start_with_settings() {
 
 // Work time FF FF like the original panel.
 void Autoterm::write_settings_(uint8_t cmd, const AutotermSettings &s) {
-  uint8_t payload[6] = {0xFF, 0xFF, s[SETTING_MODE], s[SETTING_TEMPERATURE], s[SETTING_VENTILATION], s[SETTING_POWER]};
+  const uint8_t stop_at_target = s[SETTING_VENTILATION] ? AT_STOP_AT_TARGET_ON : AT_STOP_AT_TARGET_OFF;
+  uint8_t payload[6] = {0xFF, 0xFF, s[SETTING_MODE], s[SETTING_TEMPERATURE], stop_at_target, s[SETTING_POWER]};
   this->send_frame_(cmd, payload, sizeof(payload));
 }
 
 // A start or a complete set of settings replaces changes that are still waiting.
 void Autoterm::note_settings_sent_(const AutotermSettings &s) {
+  // In the temperature modes the power is only the level to begin with, not a new setting.
+  if (s[SETTING_MODE] == MODE_POWER_LEVEL)
+    this->kept_power_ = s[SETTING_POWER];
+  else if (this->dirty_ & (1 << SETTING_POWER))
+    this->kept_power_ = this->wanted_[SETTING_POWER];
   this->known_ = s;
   this->dirty_ = 0;
   this->settings_step_ = SettingsStep::IDLE;
@@ -657,6 +707,7 @@ void Autoterm::handle_settings_5d_(const uint8_t *p, uint8_t len) {
 }
 
 void Autoterm::stop_heater() {
+  this->start_after_stop_ = false;
   this->stop_pending_ = true;
   this->stop_attempts_ = 0;
   this->send_stop_();
@@ -672,8 +723,9 @@ void Autoterm::check_stop_() {
   if (!this->stop_pending_ || millis() - this->last_stop_ms_ < AT_STOP_RETRY_MS)
     return;
   this->send_stop_();
-  if (this->stop_attempts_ % 10 == 0)
+  if (this->stop_attempts_ % 10 == 0) {
     ESP_LOGW(TAG, "Stop not acknowledged after %u attempts, still trying", (unsigned) this->stop_attempts_);
+  }
 }
 
 void Autoterm::start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power, uint8_t ventilation) {
@@ -690,12 +742,39 @@ void Autoterm::start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power, 
     ESP_LOGW(TAG, "[5D] EXPERIMENTAL start sent: 00 %02X (%u C)", temperature_c, temperature_c);
     return;
   }
+  const AutotermSettings s{{mode, temperature_c, (uint8_t) (ventilation == AT_STOP_AT_TARGET_ON), power}};
+  if (this->phase_ == AutotermPhase::VENTILATION || this->start_after_stop_) {
+    ESP_LOGI(TAG, "Stopping the ventilation before the start");
+    this->stop_heater();
+    this->start_after_stop_ = true;
+    this->standby_seen_ = false;
+    this->start_request_ms_ = millis();
+    this->start_settings_ = s;
+    return;
+  }
+  this->send_start_(s);
+}
+
+void Autoterm::send_start_(const AutotermSettings &s) {
   this->stop_pending_ = false;  // superseded by the new command
-  const AutotermSettings s{{mode, temperature_c, ventilation, power}};
   this->write_settings_(AT_CMD_START, s);
   this->note_settings_sent_(s);
   if (this->phase_ != AutotermPhase::NO_CONNECTION)
     this->phase_ = AutotermPhase::IGNITION;  // the status follows later
+}
+
+// A start that was requested while ventilating.
+void Autoterm::check_start_() {
+  if (!this->start_after_stop_)
+    return;
+  const uint32_t now = millis();
+  if (this->standby_seen_ && now - this->standby_ms_ >= AT_START_SETTLE_MS) {
+    this->start_after_stop_ = false;
+    this->send_start_(this->start_settings_);
+  } else if (now - this->start_request_ms_ >= AT_START_LIMIT_MS) {
+    this->start_after_stop_ = false;
+    ESP_LOGW(TAG, "Not started: the heater did not return to standby after the ventilation");
+  }
 }
 
 void Autoterm::set_target_temperature(uint8_t temperature_c) {
@@ -712,6 +791,7 @@ bool Autoterm::ventilate(uint8_t level) {
     return false;
   }
   this->stop_pending_ = false;  // superseded by the new command
+  this->start_after_stop_ = false;
   uint8_t payload[4] = {0xFF, 0xFF, level, 0x0F};
   this->send_frame_(AT_CMD_VENTILATE, payload, sizeof(payload));
   // From now on the power byte of the settings is the fan level, the status follows later.
@@ -730,7 +810,11 @@ void Autoterm::report_panel_temperature(uint8_t temperature_c) {
 void Autoterm::send_settings_air2d(uint8_t mode, uint8_t temperature_c, uint8_t power, uint8_t ventilation) {
   if (!this->require_model_(MODEL_AIR_2D, "send_settings_air2d"))
     return;
-  const AutotermSettings s{{mode, temperature_c, ventilation, power}};
+  const AutotermSettings s{{mode, temperature_c, (uint8_t) (ventilation == AT_STOP_AT_TARGET_ON), power}};
+  if (this->start_after_stop_) {
+    this->start_settings_ = s;  // the waiting start contains them
+    return;
+  }
   this->write_settings_(AT_CMD_SETTINGS, s);
   this->note_settings_sent_(s);
   ESP_LOGD(TAG, "[2D] settings: mode=0x%02X temp=%u power=%u vent=%u", mode, temperature_c, power, ventilation);

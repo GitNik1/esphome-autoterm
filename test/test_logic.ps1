@@ -164,10 +164,10 @@ Check "request_status()"            (BuildFrame 0x0F @())                       
 Check "stop_heater()"               (BuildFrame 0x03 @())                        "AA,3,0,0,3,5D,7C"
 # settings poll 0x02 len0 ; real: AA,3,0,0,2,9D,BD
 Check "request settings (0x02)"     (BuildFrame 0x02 @())                        "AA,3,0,0,2,9D,BD"
-# start_heater(mode=4,temp=0xF,power=5) ; real: AA,3,6,0,1,FF,FF,4,F,0,5,7A,1F
-Check "start_heater(4,15,5)"        (BuildFrame 0x01 @(0xFF,0xFF,0x04,0x0F,0x00,0x05)) "AA,3,6,0,1,FF,FF,4,F,0,5,7A,1F"
-# set_target_temperature(30=0x1E) ; real: AA,3,6,0,2,FF,FF,2,1E,0,5,F7,7C
-Check "set_target_temperature(30)"  (BuildFrame 0x02 @(0xFF,0xFF,0x02,0x1E,0x00,0x05)) "AA,3,6,0,2,FF,FF,2,1E,0,5,F7,7C"
+# start of the panel (mode 4, 15 C, power 5) ; real: AA,3,6,0,1,FF,FF,4,F,0,5,7A,1F
+Check "panel start (4,15,5)"        (BuildFrame 0x01 @(0xFF,0xFF,0x04,0x0F,0x00,0x05)) "AA,3,6,0,1,FF,FF,4,F,0,5,7A,1F"
+# settings of the panel (30 C = 0x1E) ; real: AA,3,6,0,2,FF,FF,2,1E,0,5,F7,7C
+Check "panel settings (30 C)"       (BuildFrame 0x02 @(0xFF,0xFF,0x02,0x1E,0x00,0x05)) "AA,3,6,0,2,FF,FF,2,1E,0,5,F7,7C"
 # ventilate(6) ; real: AA,3,4,0,23,FF,FF,6,F,C5,F
 Check "ventilate(6)"                (BuildFrame 0x23 @(0xFF,0xFF,0x06,0x0F))      "AA,3,4,0,23,FF,FF,6,F,C5,F"
 # report_panel_temperature(0x12) ; real: AA,3,1,0,11,12,B0,D1

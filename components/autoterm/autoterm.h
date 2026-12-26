@@ -44,11 +44,15 @@ enum AutotermMode : uint8_t {
 enum AutotermSetting : uint8_t {
   SETTING_MODE,
   SETTING_TEMPERATURE,
-  SETTING_VENTILATION,  // 0 = reduce power at the target, 1 = stop burning
+  SETTING_VENTILATION,  // stop at target: 0 = reduce the power, 1 = stop burning
   SETTING_POWER,
   SETTING_COUNT,
 };
 using AutotermSettings = std::array<uint8_t, SETTING_COUNT>;
+// The same setting in a frame. 0 means "not set": an Air 2D that has stored 1 keeps it when
+// 0 is written, so off needs its own value.
+static const uint8_t AT_STOP_AT_TARGET_ON = 0x01;
+static const uint8_t AT_STOP_AT_TARGET_OFF = 0x02;
 
 // Longest payload that is still accepted as a frame (the real ones are <= 19 bytes).
 // A bigger LEN byte is noise and must not make the parser wait or overflow.
@@ -58,6 +62,11 @@ static const uint8_t AT_RX_BUFFER = AT_MAX_PAYLOAD + AT_FRAME_OVERHEAD;
 
 // A stop is repeated until the heater acknowledges it.
 static const uint32_t AT_STOP_RETRY_MS = 1000;
+// Start while ventilating: an Air 2D acknowledges it but keeps ventilating. It is stopped first
+// and started once it has reported standby for the settle time (the fan runs out meanwhile). If
+// that takes longer than the limit the start is dropped, so that it cannot ignite much later.
+static const uint32_t AT_START_SETTLE_MS = 2000;
+static const uint32_t AT_START_LIMIT_MS = 15000;
 // No status reply for this long (at least 5 poll intervals) = connection lost.
 static const uint32_t AT_LINK_TIMEOUT_MS = 10000;
 
@@ -89,12 +98,14 @@ static const uint8_t AT_MINOR_STOPPING = 0x04;     // 3.4
 static const uint8_t AT_MINOR_VENTILATION = 0x23;  // 3.35 = CMD 0x23
 
 // Air 2D operating state (status payload P9).
+static const uint8_t AT_2D_OP_PURGE = 0x06;  // also while waiting, then with the fan off
 static const uint8_t AT_2D_OP_VENTILATION = 0x08;
 
 // What the heater is doing, decoded from major and minor state.
 enum class AutotermPhase : uint8_t {
   STANDBY,
   IGNITION,     // purge, glow plug, ignition
+  WAITING,      // Air 2D: started, but warm enough. Ignites by itself when heat is needed
   HEATING,      // flame burning: ramp-up and regular operation
   SHUTDOWN,     // stopping
   VENTILATION,  // fan only
@@ -153,10 +164,13 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
 
   // High-level control (call from automations / climate)
   void request_status();
-  // Air 2D: 6-byte start {FF FF mode temp ventilation power}.
+  // Air 2D: 6-byte start {FF FF mode temp ventilation power}. While ventilating the heater is
+  //         stopped first and started a few seconds later, see start_is_waiting().
   // Flow 5D: EXPERIMENTAL 2-byte start {00 temp}, only with experimental_control
   //          (mode and power are ignored).
   void start_heater(uint8_t mode, uint8_t temperature_c, uint8_t power, uint8_t ventilation = 0);
+  // The start waits until the ventilation has ended. stop_heater() or ventilate() cancel it.
+  bool start_is_waiting() const { return this->start_after_stop_; }
   // Repeated every second until the heater acknowledges it.
   void stop_heater();
   void set_target_temperature(uint8_t temperature_c);
@@ -194,8 +208,7 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
 
   // Settings commands (sent when user changes settings; heater stores them persistently)
   // Air 2D: CMD 0x02, payload {FF FF mode temp ventilation power}
-  // ventilation: 0=off (modulating, stays lit), 1=on (cycling, shuts off at setpoint).
-  // Read back as 1 in one capture; writing 1 is untested.
+  // ventilation: 1 = on (cycling, shuts off at setpoint), else off (modulating, stays lit).
   void send_settings_air2d(uint8_t mode, uint8_t temperature_c, uint8_t power, uint8_t ventilation = 0);
   // Flow 5D: CMD 0x20, 9-byte payload (see PROTOCOL_5D.md / sniffer analysis)
   void send_settings_5d(uint8_t twait_p, uint8_t warmup_auto, uint8_t twait_wu,
@@ -220,6 +233,8 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   void status_received_(AutotermPhase phase, uint8_t error);
   void send_stop_();
   void check_stop_();
+  void send_start_(const AutotermSettings &s);
+  void check_start_();
   void check_link_();
   bool require_model_(AutotermModel model, const char *what);
   void write_settings_(uint8_t cmd, const AutotermSettings &s);
@@ -254,6 +269,11 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   bool stop_pending_{false};  // stop sent, not acknowledged yet
   uint32_t stop_attempts_{0};
   uint32_t last_stop_ms_{0};
+  bool start_after_stop_{false};  // Air 2D: start as soon as the ventilation has ended
+  bool standby_seen_{false};      // the heater reported standby after that stop
+  uint32_t standby_ms_{0};
+  uint32_t start_request_ms_{0};
+  AutotermSettings start_settings_{};
   bool link_lost_{false};
   uint32_t last_status_ms_{0};
   int last_error_{-1};  // -1 = nothing published yet
@@ -274,6 +294,10 @@ class Autoterm : public PollingComponent, public uart::UARTDevice {
   uint8_t sent_mask_{0};
   uint32_t settings_ms_{0};  // last read request
   AutotermSettings known_{};
+  // Level for "By power". The heater overwrites its own copy while ventilating (fan level) and
+  // while heating to a temperature (level it has chosen itself).
+  int16_t kept_power_{-1};
+  bool power_overwritten_{false};
   AutotermSettings wanted_{};
   AutotermSettings sent_{};
   std::array<int16_t, SETTING_COUNT> published_{{-1, -1, -1, -1}};
