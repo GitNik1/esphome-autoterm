@@ -31,10 +31,11 @@ void AutotermFan::control(const fan::FanCall &call) {
     }
   } else if (this->state) {
     // Stop only the ventilation: if the heater is heating or cooling down by now, the
-    // stop would hit that instead.
+    // stop would hit that instead. A waiting start has already stopped the ventilation.
     const AutotermPhase phase = this->parent_->get_phase();
-    if (phase == AutotermPhase::VENTILATION || phase == AutotermPhase::STANDBY ||
-        phase == AutotermPhase::NO_CONNECTION)
+    if (!this->parent_->start_is_waiting() &&
+        (phase == AutotermPhase::VENTILATION || phase == AutotermPhase::STANDBY ||
+         phase == AutotermPhase::NO_CONNECTION))
       this->parent_->stop_heater();
   }
   if (on || this->state) {

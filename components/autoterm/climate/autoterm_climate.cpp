@@ -179,7 +179,7 @@ void AutotermClimate::on_status_(const AutotermStatus &st) {
   else if (standby)
     action = this->mode == climate::CLIMATE_MODE_OFF ? climate::CLIMATE_ACTION_OFF : climate::CLIMATE_ACTION_IDLE;
   else
-    action = climate::CLIMATE_ACTION_IDLE;  // shutdown / cooldown
+    action = climate::CLIMATE_ACTION_IDLE;  // shutdown / cooldown / waiting for demand
   if (action != this->action) {
     this->action = action;
     changed = true;
@@ -191,7 +191,7 @@ void AutotermClimate::on_status_(const AutotermStatus &st) {
     climate::ClimateMode m = this->mode;
     if (ventilating)
       m = climate::CLIMATE_MODE_FAN_ONLY;
-    else if (burning)
+    else if (burning || st.phase == AutotermPhase::WAITING)
       m = climate::CLIMATE_MODE_HEAT;
     else if (standby)
       m = climate::CLIMATE_MODE_OFF;

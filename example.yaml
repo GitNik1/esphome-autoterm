@@ -39,6 +39,8 @@ autoterm:
     name: "Heater Voltage"
   core_temperature:
     name: "Heater Core Temperature"
+  intake_temperature:
+    name: "Heater Intake Temperature"
   fan_setpoint:
     name: "Heater Fan Setpoint"
   fan_actual:
@@ -90,3 +92,11 @@ fan:
   - platform: autoterm
     autoterm_id: heater
     name: "Heater Ventilation"
+
+# 7) Thermostat: off, heat to a target temperature, fan only. "heater" uses the heater's own
+#    sensor in the intake air, so the heater has to draw its air from the room.
+climate:
+  - platform: autoterm
+    autoterm_id: heater
+    name: "Heater"
+    temperature_source: heater

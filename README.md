@@ -12,7 +12,7 @@ monitored and controlled from Home Assistant without the original control panel.
 |---|---|---|
 | Baud rate | 9600 | 2400 |
 | Status | decoded from captures | voltage, coolant temperature, standby and preheat decoded; fan, fuel pump and water pump still unknown |
-| Start / stop | frames identical to those of the original panel | stop uses the 2D frame (no 5D capture yet); start is a guess and off by default (`experimental_control`) |
+| Start / stop | frames of the original panel, start, heating and stop checked on a heater | stop uses the 2D frame (no 5D capture yet); start is a guess and off by default (`experimental_control`) |
 | Byte map | [`PROTOCOL.md`](PROTOCOL.md) | [`PROTOCOL_5D.md`](PROTOCOL_5D.md) |
 
 The component replaces the original control panel. It does not emulate the panel's
@@ -118,11 +118,16 @@ heater is not supported yet.
 |---|---|---|
 | `Standby` | off, waiting | off |
 | `Ignition` | purge, glow plug, ignition | on |
+| `Waiting` | started, but the target is already reached (Air 2D) | off |
 | `Heating` | flame burning | on |
-| `Shutdown` | stopping | off |
+| `Shutdown` | flame going out because no more heat is needed | off |
 | `Ventilation` | fan only | off |
 | `Cooldown` | fan cools the heat exchanger after a stop | off |
 | `No connection` | the heater does not answer | unknown |
+
+**`Waiting` is not off:** the heater ignites by itself as soon as the temperature falls below the
+target. The climate shows heat with the action idle meanwhile. Do not use `running` to decide
+whether the heater is switched on.
 
 On the Flow 5D `running` is on in every state except `Standby`, because only standby and
 preheat have been captured there.
@@ -136,7 +141,7 @@ meanings come from other projects (see [`PROTOCOL.md`](PROTOCOL.md#error-codes))
 them has occurred in our own captures. The component cannot reset a locked heater.
 
 All sensor blocks are **optional** — omit any you don't need. See
-[`example.yaml`](example.yaml) for a full config with settings and control buttons.
+[`example.yaml`](example.yaml) for a full config with settings, control buttons and climate.
 
 ### Flow 5D (liquid heater)
 
@@ -191,7 +196,7 @@ and the climate shows:
 | `temperature_source` | Sensor | Heater mode |
 |---|---|---|
 | `panel` | `panel_temperature` of the hub, which must be set. Without it the heater always gets 20 °C and cannot regulate. | By T panel |
-| `heater` | The heater's own sensor in the intake air, no extra sensor needed. Only useful if the heater draws its air from the room. Not yet tested on a heater. | By T heater |
+| `heater` | The heater's own sensor in the intake air, no extra sensor needed. Only useful if the heater draws its air from the room. After heating, the warm heater can raise its own reading for a while. | By T heater |
 
 On the Flow 5D the climate shows the coolant temperature and heating action;
 it offers HEAT (target 20–90 °C) only with `experimental_control: true`. The
@@ -200,7 +205,7 @@ reflected after a few seconds. Choosing OFF always sends the stop command, even 
 the climate already shows OFF.
 
 FAN_ONLY can only be switched on from standby, see [Ventilation](#ventilation). Otherwise the
-climate keeps its mode.
+climate keeps its mode. Changing from FAN_ONLY to HEAT works, but takes a few seconds longer.
 
 A stop, from the climate or from `stop_heater()`, is repeated every second until the
 heater acknowledges it. A later start or ventilation command replaces it.
@@ -248,12 +253,17 @@ Flow 5D.
   read once, changes and `start` are ignored with a warning in the log.
 - **While ventilating**, the heater reports the fan level in place of the power. The power
   keeps its last value and changes are written when the ventilation ends.
+- **Your power setting comes back.** The heater overwrites it with the fan level, and with a
+  level of its own choice while it heats to a temperature. The component writes your value
+  again when the heater is back in standby. This does not work if the ESP was restarted in the
+  meantime.
 
 "By T panel" regulates against `panel_temperature`. Without that option the heater always
 gets 20 °C.
 
 The climate uses "By T panel" or "By T heater" (see [Climate](#climate)) with its own target
 and `power` and turns `stop_at_target` off. These entities then show the values of the climate.
+Afterwards the power returns to your setting, mode and target temperature stay.
 Use the climate to heat to a room temperature, and these entities to choose mode and power
 yourself.
 
@@ -274,6 +284,29 @@ show the same state.
   flame has not been captured. This also applies to the climate and to `ventilate()`. The
   level can be changed while ventilating.
 - **Switching off** only stops the ventilation, never the heating.
+- **Starting to heat while ventilating:** the Air 2D acknowledges such a start but does not
+  ignite. The component therefore stops the ventilation, waits until the heater has been in
+  standby for two seconds and starts then. A stop or a new ventilation command in the meantime
+  cancels the start. If the heater does not reach standby within 15 seconds, the start is dropped
+  with a warning in the log.
+
+### Home Assistant dashboard
+
+[`docs/home-assistant-dashboard.yaml`](docs/home-assistant-dashboard.yaml) is a ready-made
+dashboard for the Air 2D with built-in cards only:
+
+![Air 2D dashboard: thermostat, settings and status](docs/dashboard.png)
+
+- **Heater:** a coloured card with the current state, the error if there is one, and the climate
+  as a thermostat card (off / heat / fan only, three fan levels).
+- **Settings:** mode, target temperature, power, stop at target, start, stop and ventilation.
+  Start asks for confirmation.
+- **Status:** state, error, connection, voltage and temperatures, with graphs of the last 6 hours.
+
+To use it, create an empty dashboard, open **Edit → ⋮ → Raw configuration editor** and paste the
+file. It is written for the entities in [`example.yaml`](example.yaml). Your entity IDs can start
+differently: replace `autoterm_2d_heater` with the beginning of your own, and remove the cards you
+have no entity for.
 
 ### Control from lambdas
 
